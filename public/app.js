@@ -1963,10 +1963,6 @@ function latestTimestamp(...values) {
   )).value;
 }
 
-function sessionActivityAt(session) {
-  return session.lastActivityAt ?? session.updatedAt;
-}
-
 function touchSessionActivity(sessionId, activityAt = new Date().toISOString()) {
   const session = state.sessions.find((item) => item.sessionId === sessionId);
   if (!session) {
@@ -3128,13 +3124,12 @@ function renderSessionList() {
       ].filter(Boolean).join(" ").toLowerCase().includes(filter);
     })
     .sort((left, right) => {
-      const rightActivity = timestampValue(sessionActivityAt(right));
-      const leftActivity = timestampValue(sessionActivityAt(left));
-      if (Number.isFinite(rightActivity) && Number.isFinite(leftActivity)) {
-        return rightActivity - leftActivity;
-      }
-      return String(sessionActivityAt(right) ?? "")
-        .localeCompare(String(sessionActivityAt(left) ?? ""));
+      const rightActivity = timestampValue(right.lastActivityAt);
+      const leftActivity = timestampValue(left.lastActivityAt);
+      const byActivity = Number.isFinite(rightActivity) && Number.isFinite(leftActivity)
+        ? rightActivity - leftActivity
+        : String(right.lastActivityAt ?? "").localeCompare(String(left.lastActivityAt ?? ""));
+      return byActivity || left.sessionId.localeCompare(right.sessionId);
     });
   const activeSessions = sessions.filter((session) => !session.archivedAt);
   const archivedSessions = sessions.filter((session) => session.archivedAt);
@@ -3210,7 +3205,7 @@ function createSessionRow(session, { archived = false } = {}) {
   button.disabled = deleting;
   button.innerHTML = `
     <span class="session-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-    <span class="session-meta">${escapeHtml(relativeTime(sessionActivityAt(session)))}</span>
+    <span class="session-meta">${escapeHtml(relativeTime(session.lastActivityAt))}</span>
     ${deleting
       ? `<span class="session-status session-status-deleting" role="status">Deleting</span>`
       : working
@@ -7381,7 +7376,9 @@ function handleSessionUpdate(params, expectedSessionId = null, targetConversatio
       break;
     case "usage_update":
       applyContextUsage(update, conversation);
-      setStatus("Copilot is working...", conversation);
+      if (promptIsActive(conversation)) {
+        setStatus("Copilot is working...", conversation);
+      }
       break;
     case "config_option_update":
       conversation.configOptions = Array.isArray(update.configOptions)
@@ -7406,9 +7403,6 @@ function handleSessionUpdate(params, expectedSessionId = null, targetConversatio
           } else if (!conversation.activeSessionTitleOverride) {
             session.title = update.title;
           }
-        }
-        if (typeof update.updatedAt === "string") {
-          session.updatedAt = update.updatedAt;
         }
         if (isActiveConversation(conversation)) {
           renderConversationControls();
@@ -7842,8 +7836,8 @@ async function refreshSessions() {
       promptId: promptState.promptId,
       lastActivityAt: latestTimestamp(
         previousSession?.lastActivityAt,
-        session.lastActivityAt ?? session.updatedAt
-      ),
+        session.lastActivityAt
+      ) ?? null,
       ...(conversation?.activeSessionTitleOverride
         ? { title: conversation.activeSessionTitleOverride }
         : conversation?.activeSessionIsNew
@@ -8297,12 +8291,12 @@ function upsertSession(session) {
   const previousSession = state.sessions.find((item) => item.sessionId === session.sessionId);
   const lastActivityAt = latestTimestamp(
     previousSession?.lastActivityAt,
-    session.lastActivityAt ?? session.updatedAt
-  );
+    session.lastActivityAt
+  ) ?? null;
   state.sessions = [
     {
       ...session,
-      ...(lastActivityAt ? { lastActivityAt } : {}),
+      lastActivityAt,
       ...(promptState ? {
         busy: promptState.busy,
         promptId: promptState.promptId

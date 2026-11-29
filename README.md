@@ -300,10 +300,14 @@ prompt. After starting a conversation, changes to model, context, or reasoning
 apply to its next prompt.
 The model and reasoning controls use the options advertised by the installed
 Copilot CLI. Changing the model refreshes the available reasoning options using
-the selected context profile; an unsupported reasoning default falls back to
-the value advertised for that model. Context is passed explicitly to the CLI
-as `--context default` or `--context long_context`. Each model/context profile
-uses a separate reusable ACP process, with the model also passed as `--model`.
+the selected context profile. If the saved reasoning effort is incompatible
+with the selected model, the app starts that model's ACP process with the
+model's advertised default from the Copilot SDK model list, so the CLI does not
+reject the saved effort. You can then select any effort the model advertises.
+Context is passed explicitly to the CLI as `--context default` or
+`--context long_context`. Each model/context profile
+uses a separate reusable ACP process, with the model also passed as `--model`
+and, when needed, `--reasoning-effort`.
 Changing model or context reloads the conversation through the selected profile,
 preserving its history and compatible reasoning preference. Each conversation's
 last-used context, model, and reasoning are stored in
@@ -443,7 +447,10 @@ Copilot CLI does not keep a changed working directory.
 These are web-interface metadata and do not modify the underlying Copilot
 session transcript. Selecting or loading a conversation does not update its
 last-activity timestamp or move it to the top of the sidebar, including after
-a refresh. Submitting a prompt and actual server activity update the ordering.
+a refresh. Submitting a prompt updates the ordering as it starts and finishes.
+Replayed messages, tool updates, and usage or session metadata cannot change
+the timestamp, even if they arrive after history has loaded. A missing
+activity time stays unknown when a conversation is opened.
 Replayed native events are historical: opening or switching a conversation does
 not count old usage again or treat it as new activity.
 Writes to each metadata file are serialized and replace

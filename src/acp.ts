@@ -175,6 +175,7 @@ export class AcpConnection {
   private readonly allowAll: boolean;
   public readonly context: ContextTier;
   public readonly model: string | undefined;
+  private readonly reasoningEffort: string | undefined;
   private child: ChildProcessWithoutNullStreams | undefined;
   private stdoutBuffer = "";
   private nextRequestId = 1;
@@ -200,6 +201,7 @@ export class AcpConnection {
     allowAll?: boolean;
     context?: ContextTier;
     model?: string;
+    reasoningEffort?: string;
     promptStall?: Partial<PromptStallOptions>;
   }) {
     this.command = options.command;
@@ -209,6 +211,7 @@ export class AcpConnection {
     this.allowAll = options.allowAll === true;
     this.context = options.context ?? "default";
     this.model = options.model;
+    this.reasoningEffort = options.reasoningEffort;
     this.promptStall = { ...defaultPromptStallOptions, ...options.promptStall };
   }
 
@@ -549,6 +552,9 @@ export class AcpConnection {
     const args = ["--context", this.context, "--acp", "--no-color"];
     if (this.model !== undefined) {
       args.push("--model", this.model);
+    }
+    if (this.reasoningEffort !== undefined) {
+      args.push("--reasoning-effort", this.reasoningEffort);
     }
     if (this.allowAll) {
       args.push("--allow-all");
@@ -1082,6 +1088,8 @@ export class AcpConnectionManager {
   private readonly sessionConfigPreferences = new Map<string, Map<string, string | boolean>>();
   private readonly sessionContextPreferences = new Map<string, ContextTier>();
   private readonly preferencesPath: string | undefined;
+  private readonly startupReasoningEffort:
+    ((model: string) => Promise<string | undefined> | undefined) | undefined;
   private readonly preferenceWrites = new SerialTaskQueue();
   private preferencesLoad: Promise<void> | undefined;
   private readonly profileDefaults = new Map<string, SessionSetup>();
@@ -1101,6 +1109,7 @@ export class AcpConnectionManager {
     clientTitle?: string;
     allowAll?: boolean;
     preferencesPath?: string;
+    startupReasoningEffort?: (model: string) => Promise<string | undefined> | undefined;
   }) {
     this.command = options.command;
     this.cwd = options.cwd;
@@ -1108,6 +1117,7 @@ export class AcpConnectionManager {
     this.clientTitle = options.clientTitle ?? "Copilot Web";
     this.allowAll = options.allowAll === true;
     this.preferencesPath = options.preferencesPath;
+    this.startupReasoningEffort = options.startupReasoningEffort;
   }
 
   public async start(context: ContextTier = "default"): Promise<void> {
@@ -1512,6 +1522,15 @@ export class AcpConnectionManager {
 
   private async createConnection(context: ContextTier, model?: string): Promise<AcpConnection> {
     const key = this.connectionKey(context, model);
+    // Only a model that needs a lookup waits here, so other connections start without yielding.
+    const pendingEffort = model === undefined ? undefined : this.startupReasoningEffort?.(model);
+    const reasoningEffort = pendingEffort === undefined ? undefined : await pendingEffort;
+    // Another request may have created this connection while the effort was resolved.
+    const existing = this.connections.get(key);
+    if (existing) {
+      await existing.start();
+      return existing;
+    }
     const connection = new AcpConnection({
       command: this.command,
       cwd: this.cwd,
@@ -1519,7 +1538,8 @@ export class AcpConnectionManager {
       clientTitle: this.clientTitle,
       allowAll: this.allowAll,
       context,
-      ...(model === undefined ? {} : { model })
+      ...(model === undefined ? {} : { model }),
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     });
     this.forwardEvents(context, connection);
     this.connections.set(key, connection);

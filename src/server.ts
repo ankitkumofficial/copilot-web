@@ -53,6 +53,7 @@ import {
   type NativeMessage,
   type NativeMessageCollection
 } from "./history.js";
+import { CopilotModelCatalog, fallbackReasoningEffort } from "./copilot-models.js";
 import { fileEditEventFilter, latestEditedRepository, observeToolUpdate, RecentFileEdits } from "./file-edits.js";
 import {
   AttachmentStore,
@@ -209,7 +210,7 @@ interface GitHubQuota {
 }
 
 type SessionTitleOverrides = Map<string, string>;
-type SessionActivityCache = Map<string, string>;
+type SessionActivityCache = Map<string, string | null>;
 type SessionArchive = Map<string, string>;
 
 class HttpError extends Error {
@@ -913,14 +914,14 @@ async function loadSessionActivity(filePath: string): Promise<SessionActivityCac
     throw new Error(`Session activity at ${filePath} is not a JSON object`);
   }
 
-  const activity = new Map<string, string>();
+  const activity: SessionActivityCache = new Map();
   for (const [sessionId, value] of Object.entries(parsed)) {
     if (!validSessionId(sessionId)) {
       throw new Error(`Session activity at ${filePath} contains an invalid session id`);
     }
     activity.set(
       sessionId,
-      parsePersistedSessionActivity(value, filePath, sessionId)
+      value === null ? null : parsePersistedSessionActivity(value, filePath, sessionId)
     );
   }
   return activity;
@@ -1085,23 +1086,6 @@ function updateSessionUsage(usage: SessionUsage, event: JsonObject): boolean {
   }
 
   return false;
-}
-
-function isSessionUpdateActivity(params: JsonObject): boolean {
-  const update = isRecord(params.update) ? params.update : undefined;
-  const sessionUpdate = update?.sessionUpdate;
-  return sessionUpdate === "user_message_chunk" ||
-    sessionUpdate === "agent_message_chunk" ||
-    sessionUpdate === "agent_thought_chunk" ||
-    sessionUpdate === "tool_call" ||
-    sessionUpdate === "tool_call_update" ||
-    sessionUpdate === "plan" ||
-    sessionUpdate === "usage_update";
-}
-
-function isSessionEventActivity(params: JsonObject): boolean {
-  return params.type === "assistant.usage" ||
-    params.type === "session.usage_checkpoint";
 }
 
 function parseContext(value: unknown): ContextTier {
@@ -1445,7 +1429,15 @@ function isModelConfigOption(option: JsonObject): boolean {
     option.category === "thought_level";
 }
 
+let latestCopilotDefaults: NewSessionDefaults | undefined;
+
 async function readCopilotDefaults(): Promise<NewSessionDefaults> {
+  const defaults = await readCopilotSettingsDefaults();
+  latestCopilotDefaults = defaults;
+  return defaults;
+}
+
+async function readCopilotSettingsDefaults(): Promise<NewSessionDefaults> {
   const copilotHome = process.env.COPILOT_HOME
     ? expandHome(process.env.COPILOT_HOME)
     : path.join(os.homedir(), ".copilot");
@@ -1533,12 +1525,32 @@ async function main(): Promise<void> {
     path.join(os.homedir(), ".copilot-web", "attachments")
   );
 
+  const modelCatalog = new CopilotModelCatalog({
+    ...(copilotSdkPath === undefined ? {} : { sdkPath: copilotSdkPath }),
+    command: copilotExecutable,
+    cwd: projectsDirectory
+  });
+  modelCatalog.preload();
+  // The CLI applies its saved effort to the model it starts, so another model may need its own default.
+  const resolveStartupReasoningEffort = (model: string): Promise<string | undefined> | undefined => {
+    // Read from the cache that settings requests fill, so connection creation does not wait on the disk.
+    const defaults = latestCopilotDefaults;
+    const savedEffort = defaults?.reasoningEffort;
+    // The settings model keeps the CLI's own startup.
+    if (savedEffort === undefined || model === defaults?.model) {
+      return undefined;
+    }
+    return modelCatalog.reasoningEffortSupport(model).then((support) => (
+      support && fallbackReasoningEffort(support, savedEffort)
+    ));
+  };
   const acp = new AcpConnectionManager({
     command: copilotCommand,
     cwd: projectsDirectory,
     clientVersion: applicationVersion,
     allowAll,
-    preferencesPath: sessionPreferencesPath
+    preferencesPath: sessionPreferencesPath,
+    startupReasoningEffort: resolveStartupReasoningEffort
   });
   await acp.start();
   const copilotHistory = new CopilotHistoryReader({
@@ -2283,15 +2295,14 @@ async function main(): Promise<void> {
     terminalCapability = { enabled: false, reason };
   }
 
-  const touchSessionActivity = (
-    sessionId: string,
-    activityAt = new Date().toISOString()
-  ): void => {
+  // Advance activity on prompt start and completion, not on notifications that a load may replay.
+  const touchSessionActivity = (sessionId: string): void => {
     if (deletedSessions.has(sessionId)) {
       return;
     }
-    const latest = latestTimestamp(sessionActivityCache.get(sessionId), activityAt);
-    if (!latest || latest === sessionActivityCache.get(sessionId)) {
+    const previous = sessionActivityCache.get(sessionId);
+    const latest = latestTimestamp(previous ?? undefined, new Date().toISOString());
+    if (!latest || latest === previous) {
       return;
     }
     sessionActivityCache.set(sessionId, latest);
@@ -2302,14 +2313,20 @@ async function main(): Promise<void> {
     }, sessionId);
   };
 
+  const withSessionActivity = (session: SessionInfo) => ({
+    ...session,
+    lastActivityAt: sessionActivityCache.get(session.sessionId) ?? null
+  });
+
   const cacheSessions = (sessions: SessionInfo[]): void => {
     let activityChanged = false;
     for (const session of sessions) {
       if (deletedSessions.has(session.sessionId)) {
         continue;
       }
-      if (!sessionActivityCache.has(session.sessionId) && session.updatedAt) {
-        sessionActivityCache.set(session.sessionId, session.updatedAt);
+      // Remember missing times too: the next CLI listing may reflect a resume rather than a prompt.
+      if (!sessionActivityCache.has(session.sessionId)) {
+        sessionActivityCache.set(session.sessionId, session.updatedAt || null);
         activityChanged = true;
       }
       const customTitle = sessionTitleOverrides.get(session.sessionId);
@@ -2379,9 +2396,9 @@ async function main(): Promise<void> {
     completeLiveHistories.delete(previousSessionId);
     completeLiveHistories.add(setup.sessionId);
     sessionUsageCache.delete(previousSessionId);
-    const activity = sessionActivityCache.get(previousSessionId) ?? session.updatedAt;
+    const activity = sessionActivityCache.get(previousSessionId);
     sessionActivityCache.delete(previousSessionId);
-    if (activity) {
+    if (activity !== undefined) {
       sessionActivityCache.set(setup.sessionId, activity);
     }
     deletedSessions.add(previousSessionId);
@@ -2427,7 +2444,7 @@ async function main(): Promise<void> {
     });
     publish("session-replaced", {
       previousSessionId,
-      session: replacement,
+      session: withSessionActivity(replacement),
       context: acp.getSessionContext(setup.sessionId),
       configOptions: setup.configOptions,
       nativeMessageHistoryAvailable: copilotHistory.available,
@@ -2511,14 +2528,6 @@ async function main(): Promise<void> {
       appendReplayUpdate(replay, updateParams);
       retainReplay(sessionId, replay, !replaying);
     }
-    if (
-      sessionId &&
-      !replayingSessions.has(sessionId) &&
-      !busySessions.has(sessionId) &&
-      isSessionUpdateActivity(event.params)
-    ) {
-      touchSessionActivity(sessionId);
-    }
     if (replaying) {
       return;
     }
@@ -2571,12 +2580,6 @@ async function main(): Promise<void> {
       if (updateSessionUsage(usage, event.params)) {
         sessionUsageCache.set(sessionId, usage);
         void queueSessionUsageSave().catch(() => {});
-      }
-      if (
-        !busySessions.has(sessionId) &&
-        isSessionEventActivity(event.params)
-      ) {
-        touchSessionActivity(sessionId);
       }
     }
     if (isNativeMessageEvent(event.params)) {
@@ -2638,9 +2641,6 @@ async function main(): Promise<void> {
       );
       nativePipelineModes.set(sessionId, true);
       publish("native-message", { ...nativeMessage, sessionId, updateSequence: ++updateSequence }, sessionId);
-      if (!busyPrompt) {
-        touchSessionActivity(sessionId);
-      }
       return;
     }
     // ACP thought chunks drive the Reasoning panel; the raw native reasoning events are redundant.
@@ -2655,9 +2655,6 @@ async function main(): Promise<void> {
       : undefined;
     if (sessionId && deletedSessions.has(sessionId)) {
       return;
-    }
-    if (sessionId && !busySessions.has(sessionId)) {
-      touchSessionActivity(sessionId);
     }
     publish("permission-request", {
       requestId: event.requestId,
@@ -2896,12 +2893,9 @@ async function main(): Promise<void> {
             const cachedSession = sessionCache.get(session.sessionId) ?? session;
             const context = acp.getSessionContext(session.sessionId);
             const busyPrompt = busySessions.get(session.sessionId);
-            const lastActivityAt = sessionActivityCache.get(session.sessionId) ??
-              cachedSession.updatedAt;
             const archivedAt = sessionArchive.get(session.sessionId);
             return {
-              ...cachedSession,
-              ...(lastActivityAt ? { lastActivityAt } : {}),
+              ...withSessionActivity(cachedSession),
               ...(archivedAt ? { archivedAt } : {}),
               ...(context ? { context } : {}),
               busy: busyPrompt !== undefined,
@@ -3425,9 +3419,8 @@ async function main(): Promise<void> {
           ensureSessionAvailable(setup.sessionId);
         }
         const sessionView = {
-          ...session,
-          context,
-          lastActivityAt: sessionActivityCache.get(setup.sessionId) ?? session.updatedAt
+          ...withSessionActivity(session),
+          context
         };
         if (!busy) {
           publish("session-loaded", {
@@ -3792,7 +3785,7 @@ async function main(): Promise<void> {
       }, true);
       ensureSessionAvailable(setup.sessionId);
       jsonResponse(response, 200, {
-        session,
+        session: withSessionActivity(session),
         context: acp.getSessionContext(setup.sessionId) ?? "default",
         configOptions: setup.configOptions,
         nativeMessageHistoryAvailable: copilotHistory.available,
@@ -3826,7 +3819,7 @@ async function main(): Promise<void> {
         sessionId,
         repositoryRecordFrom({ ...repositoryRecords.get(sessionId), choice: directory })
       );
-      jsonResponse(response, 200, { session });
+      jsonResponse(response, 200, { session: withSessionActivity(session) });
       return true;
     }
 

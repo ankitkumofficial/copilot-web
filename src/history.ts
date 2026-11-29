@@ -65,6 +65,9 @@ interface CopilotSdkClient {
     sessions?: {
       readPersistedEvents?: PersistedEventsPageReader;
     };
+    models?: {
+      list?(params: Record<string, never>): Promise<unknown>;
+    };
   };
 }
 
@@ -83,7 +86,7 @@ interface CopilotSdkModule {
 }
 
 // CLI 1.0.114+ SDKs use forSpawnedStdio/runtime; older SDKs use forStdio/connection.
-function copilotSdkClientOptions(
+export function copilotSdkClientOptions(
   runtimeConnection: CopilotSdkModule["RuntimeConnection"],
   options: CopilotSdkRuntimeOptions
 ): Record<string, unknown> {
@@ -106,6 +109,23 @@ export interface CopilotHistoryReaderOptions {
   command: string;
   cwd: string;
   allowAll: boolean;
+}
+
+export async function loadCopilotSdk(sdkPath: string): Promise<CopilotSdkModule> {
+  const loaded: unknown = await import(pathToFileURL(sdkPath).href);
+  if (!isRecord(loaded)) {
+    throw new Error("The installed Copilot SDK did not export a module object");
+  }
+  const sdk = loaded as unknown as CopilotSdkModule;
+  if (
+    typeof sdk.CopilotClient !== "function" ||
+    !isRecord(sdk.RuntimeConnection) ||
+    (typeof sdk.RuntimeConnection.forSpawnedStdio !== "function" &&
+      typeof sdk.RuntimeConnection.forStdio !== "function")
+  ) {
+    throw new Error("The installed Copilot SDK does not expose its stdio client");
+  }
+  return sdk;
 }
 
 function errorMessage(error: unknown): string {
@@ -778,20 +798,7 @@ export class CopilotHistoryReader {
     }
 
     try {
-      const loaded: unknown = await import(pathToFileURL(this.options.sdkPath).href);
-      if (!isRecord(loaded)) {
-        throw new Error("The installed Copilot SDK did not export a module object");
-      }
-      const sdk = loaded as unknown as CopilotSdkModule;
-      if (
-        typeof sdk.CopilotClient !== "function" ||
-        !isRecord(sdk.RuntimeConnection) ||
-        (typeof sdk.RuntimeConnection.forSpawnedStdio !== "function" &&
-          typeof sdk.RuntimeConnection.forStdio !== "function")
-      ) {
-        throw new Error("The installed Copilot SDK does not expose its stdio client");
-      }
-
+      const sdk = await loadCopilotSdk(this.options.sdkPath);
       this.client = new sdk.CopilotClient(copilotSdkClientOptions(sdk.RuntimeConnection, {
         path: this.options.command,
         args: this.options.allowAll ? ["--allow-all"] : [],

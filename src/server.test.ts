@@ -22,9 +22,15 @@ const requestLogFile = path.join(process.cwd(), "copilot-requests.log");
 const profiles = process.env.TEST_PROFILE_SESSIONS === "true";
 const args = process.argv.slice(2);
 const startupModel = args.includes("--model") ? args[args.indexOf("--model") + 1] : undefined;
+const startupEffort = args.includes("--reasoning-effort") ? args[args.indexOf("--reasoning-effort") + 1] : undefined;
 const context = args[args.indexOf("--context") + 1];
+const neonModel = "gemini-4-neon";
+const reasoningEfforts = (model) => model === neonModel ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "max"];
+const unsupportedStartupEffort = profiles && startupModel === neonModel &&
+  !reasoningEfforts(neonModel).includes(startupEffort ?? "max");
 const sessions = new Map();
 const nativeMessages = process.env.TEST_NATIVE_MESSAGES === "true";
+const loadResumeNotifications = process.env.TEST_LOAD_RESUME_NOTIFICATIONS === "true";
 let nativeSessionCounter = process.env.TEST_EXISTING_SESSION === "true" ? 1 : 0;
 const nativeHistoryPath = path.join(process.cwd(), "native-history.json");
 const nativeTimestamp = process.env.TEST_NATIVE_TIMESTAMP ?? "2026-10-14T10:00:00.000Z";
@@ -44,13 +50,14 @@ const configOptions = (session) => profiles ? [
     options: [
       { value: "gpt-6-luna", name: "GPT-6 Luna" },
       { value: "claude-opus-5.5", name: "Claude Opus 5.5" },
-      { value: "claude-sonnet-5.5", name: "Claude Sonnet 5.5" }
+      { value: "claude-sonnet-5.5", name: "Claude Sonnet 5.5" },
+      { value: neonModel, name: "Gemini 4 Neon" }
     ]
   },
   {
     id: "reasoning_effort", type: "select", category: "thought_level",
     currentValue: session.reasoningEffort,
-    options: ["low", "medium", "max"].map((value) => ({ value, name: value }))
+    options: reasoningEfforts(session.model).map((value) => ({ value, name: value }))
   }
 ] : [];
 function createNativeEvent(type, messageId, data, offset = 0) {
@@ -247,6 +254,14 @@ input.on("line", (line) => {
   const respond = (result) => process.stdout.write(
     JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n"
   );
+  const rejectUnsupportedEffort = (operation) => process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", id: request.id, error: {
+      code: -32603,
+      message: "Request session." + operation + " failed with message: session construction failed: Model '" +
+        neonModel + "' does not support reasoning effort '" + (startupEffort ?? "max") +
+        "'. Use models.list to check which efforts the model supports."
+    }
+  }) + "\\n");
   const update = (sessionId, value) => process.stdout.write(JSON.stringify({
     jsonrpc: "2.0",
     method: "session/update",
@@ -281,11 +296,15 @@ input.on("line", (line) => {
       break;
     }
     case "session/new": {
+      if (unsupportedStartupEffort) {
+        rejectUnsupportedEffort("create");
+        break;
+      }
       const sessionId = profiles ? require("node:crypto").randomUUID()
         : nativeMessages ? "session-" + (++nativeSessionCounter) : "session-1";
       const session = {
         sessionId, model: startupModel ?? "gpt-6-luna", context,
-        reasoningEffort: "max", messages: []
+        reasoningEffort: startupEffort ?? "max", messages: []
       };
       sessions.set(sessionId, session);
       commands(sessionId);
@@ -295,6 +314,10 @@ input.on("line", (line) => {
     }
     case "session/load":
       if (profiles) {
+        if (unsupportedStartupEffort) {
+          rejectUnsupportedEffort("resume");
+          break;
+        }
         if (!fs.existsSync(sessionFile(request.params.sessionId))) {
           process.stdout.write(JSON.stringify({
             jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Session not found" }
@@ -304,6 +327,7 @@ input.on("line", (line) => {
         const session = JSON.parse(fs.readFileSync(sessionFile(request.params.sessionId), "utf8"));
         session.model = startupModel ?? session.model;
         session.context = context;
+        session.reasoningEffort = startupEffort ?? session.reasoningEffort;
         sessions.set(session.sessionId, session);
         for (const text of session.messages) {
           update(session.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
@@ -343,7 +367,31 @@ input.on("line", (line) => {
               error: { code: -32603, message: "Session load failed" }
             }) + "\\n");
           } else {
-            respond({ sessionId: request.params.sessionId, configOptions: [] });
+            const { sessionId } = request.params;
+            const updatedAt = loadResumeNotifications ? new Date().toISOString() : undefined;
+            if (updatedAt) {
+              persistNativeEvent(sessionId, { type: "session.resume", timestamp: updatedAt });
+            }
+            respond({ sessionId, configOptions: [] });
+            if (updatedAt) {
+              setTimeout(() => {
+                update(sessionId, {
+                  sessionUpdate: "tool_call_update", toolCallId: "history-tool", status: "completed"
+                });
+                for (const event of readNativeHistory(sessionId)) {
+                  if (event.type === "assistant.message" && !event.agentId) {
+                    emitNativeEvent(sessionId, event);
+                  }
+                }
+                update(sessionId, {
+                  sessionUpdate: "session_info_update", updatedAt
+                });
+                update(sessionId, { sessionUpdate: "usage_update", used: 5_000, size: 20_000 });
+                emitNativeEvent(sessionId, {
+                  type: "session.usage_checkpoint", data: { totalNanoAiu: 1_000_000_000 }
+                });
+              }, 100);
+            }
           }
         },
         Number(process.env.TEST_LOAD_DELAY_MS ?? 0)
@@ -628,6 +676,9 @@ input.on("line", (line) => {
       if (request.params.configId === "model") {
         session.model = request.params.value;
         session.context = "default";
+        if (!reasoningEfforts(session.model).includes(session.reasoningEffort)) {
+          session.reasoningEffort = session.model === neonModel ? "medium" : "max";
+        }
       } else {
         session.reasoningEffort = request.params.value;
       }
@@ -679,9 +730,9 @@ input.on("line", (line) => {
         } catch (error) {
           if (error.code !== "ENOENT") throw error;
         }
-        const ids = new Set(Object.keys(history));
-        respond({ sessions: [...ids].map((sessionId) => ({
-          sessionId, cwd: process.cwd(), title: "Unavailable tools"
+        respond({ sessions: Object.entries(history).map(([sessionId, events]) => ({
+          sessionId, cwd: process.cwd(), title: "Unavailable tools",
+          updatedAt: events.findLast((event) => event.type === "session.resume")?.timestamp
         })) });
         break;
       }
@@ -727,6 +778,13 @@ if (process.env.TEST_GH_MODE === "success") {
 const fakeCopilotSdk = `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+const modelEfforts = {
+  "gpt-6-luna": { supportedReasoningEfforts: ["low", "medium", "max"], defaultReasoningEffort: "medium" },
+  "claude-opus-5.5": { supportedReasoningEfforts: ["low", "medium", "max"], defaultReasoningEffort: "medium" },
+  "claude-sonnet-5.5": { supportedReasoningEfforts: ["low", "medium", "max"], defaultReasoningEffort: "medium" },
+  "gemini-4-neon": { supportedReasoningEfforts: ["low", "medium", "high", "xhigh"], defaultReasoningEffort: "medium" }
+};
+
 export const RuntimeConnection = {
   forSpawnedStdio(options) {
     return { kind: "spawned-stdio", ...options };
@@ -752,6 +810,11 @@ export class CopilotClient {
       })
     );
     this.rpc = {
+      models: {
+        list: async () => ({
+          models: Object.entries(modelEfforts).map(([id, efforts]) => ({ id, name: id, capabilities: {}, ...efforts }))
+        })
+      },
       sessions: {
         readPersistedEvents: async ({ sessionId, cursor, max, direction }) => {
           const requestPath = path.join(workingDirectory, "native-history-requests.jsonl");
@@ -892,6 +955,7 @@ async function startTestServer(t: TestContext, options: {
   creationDelayMs?: number;
   missingCommandMetadata?: boolean;
   loadDelayMs?: number;
+  loadResumeNotifications?: boolean;
   failRecoveryLoads?: boolean;
   profileSessions?: boolean;
   // Starts a restarted server on an earlier server's directory, keeping its home and projects.
@@ -951,10 +1015,10 @@ async function startTestServer(t: TestContext, options: {
       : ""
   ));
   await chmod(fakeCpwCommand, 0o700);
+  await mkdir(copilotSdk, { recursive: true });
+  await writeFile(path.join(copilotSdk, "package.json"), JSON.stringify({ type: "module" }));
+  await writeFile(path.join(copilotSdk, "index.js"), fakeCopilotSdk);
   if (options.nativeHistory) {
-    await mkdir(copilotSdk, { recursive: true });
-    await writeFile(path.join(copilotSdk, "package.json"), JSON.stringify({ type: "module" }));
-    await writeFile(path.join(copilotSdk, "index.js"), fakeCopilotSdk);
     await writeFile(
       path.join(projects, "native-history.json"),
       JSON.stringify({ "session-1": options.nativeHistory.events ?? [] })
@@ -978,9 +1042,7 @@ async function startTestServer(t: TestContext, options: {
         : fakeCpwCommand,
       COPILOT_ALLOW_ALL: String(options.allowAll ?? false),
       COPILOT_WEB_USER: options.webUser ?? "",
-      COPILOT_SDK_PATH: options.nativeHistory
-        ? path.join(copilotSdk, "index.js")
-        : "",
+      COPILOT_SDK_PATH: path.join(copilotSdk, "index.js"),
       COPILOT_NATIVE_SESSION_DELETE: String(options.nativeSessionDelete ?? false),
       TEST_MCP_COMMAND: String(options.advertiseMcp ?? true),
       TEST_MCP_RELOAD_ERROR: String(options.failReload ?? false),
@@ -988,6 +1050,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_CREATION_DELAY_MS: String(options.creationDelayMs ?? 0),
       TEST_COMMAND_METADATA: options.missingCommandMetadata ? "missing" : "available",
       TEST_LOAD_DELAY_MS: String(options.loadDelayMs ?? 0),
+      TEST_LOAD_RESUME_NOTIFICATIONS: String(options.loadResumeNotifications ?? false),
       TEST_FAIL_RECOVERY_LOADS: String(options.failRecoveryLoads ?? false),
       TEST_PROFILE_SESSIONS: String(options.profileSessions ?? false),
       TEST_NATIVE_MESSAGES: String(options.nativeMessages ?? false),
@@ -1002,7 +1065,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_HISTORY_READ_DELAY_MS: String(options.nativeHistory?.readDelayMs ?? 0),
       TEST_HISTORY_READ_ERROR: String(options.nativeHistory?.readError ?? false),
       TEST_HISTORY_CURSOR_EXPIRED: String(options.nativeHistory?.cursorExpired ?? false),
-      TEST_HISTORY_UNSUPPORTED: String(options.nativeHistory?.unsupported ?? false),
+      TEST_HISTORY_UNSUPPORTED: String(options.nativeHistory?.unsupported ?? !options.nativeHistory),
       TEST_PROMPT_DELAY_MS: String(options.promptDelayMs ?? 20),
       TEST_MCP_RELOAD_DELAY_MS: String(options.reloadDelayMs ?? 200),
       SHELL: "/bin/sh",
@@ -6330,6 +6393,7 @@ test("a pending repository suggestion survives a page reload until the user answ
   await evaluate(`document.querySelector("#changes-toggle").click()`);
   await waitFor(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
     .some((option) => option.dataset.root === ${JSON.stringify(picked)})`);
+  await waitFor(`!document.querySelector("#changes-repository").disabled`);
   await evaluate(`document.querySelector("#changes-repository").click()`);
   await waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
   await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
@@ -6387,6 +6451,7 @@ test("a pending repository decision and the explicit pick follow the conversatio
   await first.evaluate(`document.querySelector("#changes-toggle").click()`);
   await first.waitFor(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
     .some((option) => option.dataset.root === ${JSON.stringify(picked)})`);
+  await first.waitFor(`!document.querySelector("#changes-repository").disabled`);
   await first.evaluate(`document.querySelector("#changes-repository").click()`);
   await first.waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
   await first.evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
@@ -8924,6 +8989,67 @@ test("accepts arbitrary files from the picker and drag-and-drop", {
   );
 });
 
+test("selects Gemini Neon and applies its reasoning options despite a Max default", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true });
+  assert.equal((await server.post("config", { configId: "reasoning_effort", value: "max" })).status, 200);
+  assert.equal((await server.post("messages", { text: "An existing conversation" })).status, 200);
+  await server.copilotSettings({ model: "gpt-6-luna", contextTier: "long_context", effortLevel: "max" });
+
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const model = `document.querySelector("#model-select")`;
+  const reasoning = `document.querySelector("#reasoning-select")`;
+  const ready = `${model}?.disabled === false && ${reasoning}?.disabled === false`;
+  const choose = (select: string, value: string) => evaluate(`
+    (() => {
+      const select = ${select};
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event("change"));
+    })()
+  `);
+  const selectNeon = async () => {
+    await waitFor(`${ready} && ${model}.value === "gpt-6-luna" && ${reasoning}.value === "max"`);
+    await choose(model, "gemini-4-neon");
+    await waitFor(`${ready} && ${model}.value === "gemini-4-neon"`);
+    assert.deepEqual(
+      await evaluate(`[...${reasoning}.options].map((option) => option.value)`),
+      ["low", "medium", "high", "xhigh"]
+    );
+    assert.equal(await evaluate(`${reasoning}.value`), "medium");
+    await choose(reasoning, "high");
+    await waitFor(`${ready} && ${reasoning}.value === "high"`);
+  };
+  const send = async (text: string) => {
+    await evaluate(`
+      document.querySelector("#prompt-input").value = ${JSON.stringify(text)};
+      document.querySelector("#composer").requestSubmit();
+    `);
+    await waitFor(`${ready} && document.querySelector("#messages").textContent.includes("Done.")`);
+  };
+
+  await selectNeon();
+  await send("First message with Neon");
+  const newId = await evaluate(`document.querySelector(".session-item.active").dataset.sessionId`);
+  assert.ok(typeof newId === "string" && newId !== server.sessionId);
+  const newSession = await server.session(newId);
+  assert.ok(isRecord(newSession));
+  assert.equal(newSession.model, "gemini-4-neon");
+  assert.equal(newSession.context, "long_context");
+  assert.equal(newSession.reasoningEffort, "high");
+
+  await evaluate(`document.querySelector('[data-session-id="${server.sessionId}"]').click()`);
+  await selectNeon();
+  await send("Existing conversation with Neon");
+  const existing = await server.session(server.sessionId);
+  assert.ok(isRecord(existing));
+  assert.deepEqual(existing.messages, ["An existing conversation", "Existing conversation with Neon"]);
+  assert.equal(existing.model, "gemini-4-neon");
+  assert.equal(existing.context, "default");
+  assert.equal(existing.reasoningEffort, "high");
+});
+
 test("preserves the draft and attachments when an empty conversation changes model and context", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
@@ -9493,55 +9619,81 @@ function composerHelpers(command: Awaited<ReturnType<typeof startTestBrowser>>["
 }
 
 describe("browser UI flows 6", { concurrency: 4 }, () => {
-test("keeps conversation times and ordering unchanged when selecting and restoring history", {
-  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
-  timeout: 20_000
-}, async (t) => {
-  const originalActivity = "2026-10-01T10:00:00.000Z";
-  const server = await startTestServer(t, {
-    existingSession: true,
-    nativeMessages: true,
-    nativeHistory: { events: nativeHistoryEvents() },
-    sessionActivity: { "session-1": originalActivity }
+for (const originalActivity of ["2026-10-01T10:00:00.000Z", null]) {
+  test(`keeps conversation times and ordering unchanged when selecting and restoring history${
+    originalActivity ? "" : " without a known timestamp"
+  }`, {
+    skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+    timeout: 20_000
+  }, async (t) => {
+    const events = nativeHistoryEvents();
+    const server = await startTestServer(t, {
+      existingSession: true,
+      nativeMessages: true,
+      nativeHistory: { events },
+      ...(originalActivity ? { sessionActivity: { "session-1": originalActivity } } : {}),
+      loadResumeNotifications: true
+    });
+    if (originalActivity === null) {
+      await writeFile(path.join(server.projectsDirectory, "native-history.json"), JSON.stringify({
+        "session-0": [], "session-1": events
+      }));
+    }
+    const createdResponse = await fetch(`${server.baseUrl}/api/sessions`, {
+      method: "POST", headers: server.headers, body: "{}"
+    });
+    assert.equal(createdResponse.status, 201);
+    const created: unknown = await createdResponse.json();
+    assert.ok(isRecord(created) && isRecord(created.session));
+    const newerId = String(created.session.sessionId);
+    const initialOrder = originalActivity === null
+      ? [newerId, "session-0", "session-1"]
+      : [newerId, "session-1"];
+    const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+    await waitFor(`document.querySelectorAll(".session-item").length === ${initialOrder.length}`);
+    const order = `[...document.querySelectorAll(".session-item")].map((item) => item.dataset.sessionId)`;
+    const oldTime = `document.querySelector('[data-session-id="session-1"] .session-meta')?.textContent`;
+    const historyReady = `document.querySelector("#messages")?.textContent.includes("Native historical reply") &&
+      document.querySelector("#messages").getAttribute("aria-busy") === "false" &&
+      !document.querySelector("#usage-context-metric").hidden &&
+      !document.querySelector("#usage-aic-metric").hidden`;
+    assert.deepEqual(await evaluate(order), initialOrder);
+    const originalLabel = await evaluate(oldTime);
+    if (originalActivity === null) {
+      assert.equal(originalLabel, "No activity time");
+    } else {
+      assert.notEqual(originalLabel, "just now");
+    }
+    await evaluate(`document.querySelector('[data-session-id="session-1"]').click()`);
+    await waitFor(historyReady);
+    assert.equal(await evaluate(oldTime), originalLabel);
+    assert.deepEqual(await evaluate(order), initialOrder);
+    assert.equal(await evaluate(`document.querySelector("#composer-hint").hidden`), true);
+    const listing = await fetch(`${server.baseUrl}/api/sessions`, { headers: server.headers });
+    assert.equal(listing.status, 200);
+    const body: unknown = await listing.json();
+    assert.ok(isRecord(body) && Array.isArray(body.sessions));
+    const listed = body.sessions.filter(isRecord).find((session) => session.sessionId === "session-1");
+    assert.ok(listed && typeof listed.updatedAt === "string");
+    assert.equal(listed.lastActivityAt, originalActivity);
+    const persistedActivity = await server.metadata("session-activity.json");
+    assert.ok(isRecord(persistedActivity));
+    assert.equal(persistedActivity["session-1"], originalActivity);
+    await evaluate(`window.beforeRefresh = true`);
+    await command("Page.reload", {}, sessionId);
+    await waitFor(`!window.beforeRefresh && ${historyReady}`);
+    assert.equal(await evaluate(oldTime), originalLabel);
+    assert.deepEqual(await evaluate(order), initialOrder);
+    await evaluate(`
+      document.querySelector("#prompt-input").value = "A genuine new activity";
+      document.querySelector("#composer").requestSubmit();
+    `);
+    await waitFor(`document.querySelector(".session-item")?.dataset.sessionId === "session-1" &&
+      document.querySelector('[data-session-id="session-1"] .session-meta')?.textContent === "just now" &&
+      document.querySelector("#messages")?.textContent.includes("Done.")`);
+    await server.waitForPrompt("A genuine new activity");
   });
-  const createdResponse = await fetch(`${server.baseUrl}/api/sessions`, {
-    method: "POST", headers: server.headers, body: "{}"
-  });
-  assert.equal(createdResponse.status, 201);
-  const created: unknown = await createdResponse.json();
-  assert.ok(isRecord(created) && isRecord(created.session));
-  const newerId = String(created.session.sessionId);
-  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  await waitFor(`document.querySelectorAll(".session-item").length === 2`);
-  const order = `[...document.querySelectorAll(".session-item")].map((item) => item.dataset.sessionId)`;
-  const oldTime = `document.querySelector('[data-session-id="session-1"] .session-meta')?.textContent`;
-  assert.deepEqual(await evaluate(order), [newerId, "session-1"]);
-  const originalLabel = await evaluate(oldTime);
-  assert.notEqual(originalLabel, "just now");
-  await evaluate(`document.querySelector('[data-session-id="session-1"]').click()`);
-  await waitFor(`document.querySelector("#messages")?.textContent.includes("Native historical reply") &&
-    document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
-  assert.deepEqual(await evaluate(order), [newerId, "session-1"]);
-  assert.equal(await evaluate(oldTime), originalLabel);
-  const persistedActivity = await server.metadata("session-activity.json");
-  assert.ok(isRecord(persistedActivity));
-  assert.equal(persistedActivity["session-1"], originalActivity);
-  await evaluate(`window.beforeRefresh = true`);
-  await command("Page.reload", {}, sessionId);
-  await waitFor(`!window.beforeRefresh &&
-    document.querySelector("#messages")?.textContent.includes("Native historical reply") &&
-    document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
-  assert.deepEqual(await evaluate(order), [newerId, "session-1"]);
-  assert.equal(await evaluate(oldTime), originalLabel);
-  await evaluate(`
-    document.querySelector("#prompt-input").value = "A genuine new activity";
-    document.querySelector("#composer").requestSubmit();
-  `);
-  await waitFor(`document.querySelector(".session-item")?.dataset.sessionId === "session-1" &&
-    document.querySelector('[data-session-id="session-1"] .session-meta')?.textContent === "just now" &&
-    document.querySelector("#messages")?.textContent.includes("Done.")`);
-  await server.waitForPrompt("A genuine new activity");
-});
+}
 });
 
 test("keeps historical usage replay read-only while accepting genuine new usage", async (t) => {

@@ -1414,8 +1414,10 @@ button:disabled {
   margin-bottom: 0;
 }
 
+/* min-width: 0 lets the nowrap summary truncate instead of widening the message. */
 .tool-activity-panel {
   margin: 0;
+  min-width: 0;
   padding: 2px 0;
   border: 0;
   background: transparent;
