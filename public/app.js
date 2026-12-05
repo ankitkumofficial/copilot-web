@@ -17,6 +17,7 @@ const activeSessionStorageKey = "copilot-web-active-session";
 const pendingSendsStorageKey = "copilot-web-pending-sends";
 const selectionMessageMetadataStorageKey = "copilot-web-selection-messages";
 const screenWakeLockStorageKey = "copilot-web-keep-awake";
+const cloudSpeechStorageKey = "copilot-web-cloud-speech";
 const messageSelectionHighlightName = "copilot-web-source-selection";
 const maximumSelectionMessageMetadataEntries = 500;
 const selectionNoticeDurationMs = 4000;
@@ -846,6 +847,15 @@ const elements = {
   voiceInputStatus: document.querySelector("#voice-input-status"),
   keepAwake: document.querySelector("#keep-awake"),
   keepAwakeStatus: document.querySelector("#keep-awake-status"),
+  voicesOpen: document.querySelector("#voices-open"),
+  voicesDialog: document.querySelector("#voices-dialog"),
+  voicesCloudToggle: document.querySelector("#voices-cloud-toggle"),
+  voicesCloudEnabled: document.querySelector("#voices-cloud-enabled"),
+  voicesTabs: document.querySelector("#voices-tabs"),
+  voicesSections: document.querySelector("#voices-sections"),
+  voicesStatus: document.querySelector("#voices-status"),
+  voicesReset: document.querySelector("#voices-reset"),
+  voicesDone: document.querySelector("#voices-done"),
   reconnectTools: document.querySelector("#reconnect-tools"),
   moreActions: document.querySelector("#composer-more-button"),
   moreActionsMenu: document.querySelector("#composer-more-menu"),
@@ -930,11 +940,35 @@ const speechSynthesisApi = window.speechSynthesis &&
   : null;
 const speechVoiceLoadTimeoutMs = 3000;
 const speechStartTimeoutMs = 5000;
+const speechGoogleTimeoutMs = 90_000;
+let selectionSpeechProvider = "browser";
+let cloudSpeechSupported = false;
+let cloudSpeechEnabled = readCloudSpeechPreference();
+let speechAudioContext = null;
+const cloudSpeechNotSetTitle = "Cloud TTS is not set. Set COPILOT_WEB_GOOGLE_TTS_CREDENTIALS to a service account key file, then restart copilot-web.";
+const cloudSpeechOnTitle = "Turn off to read aloud with local system voices.";
+const cloudVoiceStorageKey = "copilot-web-cloud-voices";
+const cloudVoiceSampleLimit = 40;
+const cloudVoiceSampleTimeoutMs = 30_000;
+const cloudVoiceSampleFailedMessage = "The sample could not be played. Check the server log for details.";
+const cloudVoiceLanguageNames = { en: "English", de: "German" };
+const cloudVoiceSampleText = {
+  en: "Here is how I will read your selected text aloud.",
+  de: "So klinge ich, wenn ich markierten Text für dich vorlese."
+};
+const cloudVoiceSamples = new Map();
+let cloudVoiceOptions = [];
+let cloudVoiceDefaults = null;
+let cloudVoiceStyleMaxLength = 200;
+let cloudVoiceSampleController = null;
+let cloudVoiceSampleSource = null;
+let cloudVoiceSampleGeneration = 0;
 const selectionSpeech = {
   generation: 0,
   language: null,
   status: "idle",
   utterance: null,
+  playback: null,
   startTimer: null,
   voicesSettled: false
 };
@@ -5347,6 +5381,9 @@ function renderSelectionSpeechControls() {
     if (active) {
       label = `Stop reading aloud in ${language.name}`;
       title = label;
+    } else if (selectionSpeechProvider === "google") {
+      label = `${label} (Google Cloud voice; sends selected text to Google)`;
+      title = label;
     } else if (!speechSynthesisApi) {
       state = "unavailable";
       title = "Reading aloud is not supported by this browser.";
@@ -5362,6 +5399,7 @@ function renderSelectionSpeechControls() {
       }
     }
     button.dataset.state = state;
+    button.dataset.provider = selectionSpeechProvider;
     button.setAttribute("aria-label", label);
     button.setAttribute("aria-pressed", active ? "true" : "false");
     button.title = title;
@@ -5381,6 +5419,7 @@ function resetSelectionSpeech() {
   selectionSpeech.language = null;
   selectionSpeech.status = "idle";
   selectionSpeech.utterance = null;
+  selectionSpeech.playback = null;
   renderSelectionSpeechControls();
 }
 
@@ -5388,7 +5427,10 @@ function stopSelectionSpeech() {
   if (selectionSpeech.status === "idle") {
     return;
   }
+  const playback = selectionSpeech.playback;
   resetSelectionSpeech();
+  playback?.controller.abort();
+  playback?.source?.stop();
   speechSynthesisApi?.cancel();
 }
 
@@ -5422,7 +5464,7 @@ function speakSelectedText(languageKey) {
   if (!text) {
     return;
   }
-  if (!speechSynthesisApi) {
+  if (selectionSpeechProvider !== "google" && !speechSynthesisApi) {
     showSelectionNotice("Reading aloud is not supported by this browser.");
     return;
   }
@@ -5430,6 +5472,88 @@ function speakSelectedText(languageKey) {
     void stopVoiceInput(voiceInputState.session, {
       notice: "Voice input stopped so it does not record speech. Click the speaker again to listen."
     });
+    return;
+  }
+  stopCloudVoiceSample();
+  if (selectionSpeechProvider === "google") {
+    speakWithGoogle(languageKey, text);
+    return;
+  }
+  speakWithLocalVoice(languageKey, text);
+}
+
+function speakWithGoogle(languageKey, text) {
+  const AudioContextConstructor = window.AudioContext ?? window.webkitAudioContext;
+  if (typeof AudioContextConstructor !== "function") {
+    speakWithLocalVoice(languageKey, text);
+    return;
+  }
+  stopSelectionSpeech();
+  // Created inside the click handler, which browsers require before audio can play.
+  try {
+    speechAudioContext ??= new AudioContextConstructor();
+  } catch {
+    speakWithLocalVoice(languageKey, text);
+    return;
+  }
+  if (speechAudioContext.state === "suspended") {
+    void speechAudioContext.resume();
+  }
+  const audioContext = speechAudioContext;
+  const generation = selectionSpeech.generation;
+  const isCurrent = () => selectionSpeech.generation === generation;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), speechGoogleTimeoutMs);
+  const playback = { controller, source: null };
+  selectionSpeech.language = languageKey;
+  selectionSpeech.status = "starting";
+  selectionSpeech.playback = playback;
+  renderSelectionSpeechControls();
+  fetch("/api/speech", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, language: languageKey, ...readCloudVoiceChoice(languageKey) }),
+    signal: controller.signal
+  })
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error(`Speech request failed with status ${response.status}`);
+      }
+      return response.arrayBuffer();
+    })
+    .then((bytes) => audioContext.decodeAudioData(bytes))
+    .then((buffer) => {
+      if (!isCurrent()) {
+        return;
+      }
+      const source = audioContext.createBufferSource();
+      source.buffer = buffer;
+      source.connect(audioContext.destination);
+      source.onended = () => {
+        if (isCurrent()) {
+          resetSelectionSpeech();
+        }
+      };
+      source.start();
+      playback.source = source;
+      selectionSpeech.status = "speaking";
+      renderSelectionSpeechControls();
+    })
+    .catch((error) => {
+      if (!isCurrent()) {
+        return;
+      }
+      console.error("Google Cloud speech failed; reading aloud with the local voice", error);
+      resetSelectionSpeech();
+      speakWithLocalVoice(languageKey, text);
+    })
+    .finally(() => window.clearTimeout(timer));
+}
+
+function speakWithLocalVoice(languageKey, text) {
+  const language = selectionSpeechLanguages[languageKey];
+  if (!speechSynthesisApi) {
+    showSelectionNotice("Reading aloud is not supported by this browser.");
     return;
   }
   const selected = selectionSpeechVoice(languageKey);
@@ -5502,6 +5626,310 @@ function initializeSelectionSpeech() {
     window.setTimeout(settleVoices, speechVoiceLoadTimeoutMs);
   }
   renderSelectionSpeechControls();
+}
+
+function applySpeechCapability() {
+  const speech = state.capabilities.speech;
+  cloudSpeechSupported = speech?.provider === "google";
+  cloudVoiceOptions = Array.isArray(speech?.voices) ? speech.voices : [];
+  cloudVoiceDefaults = speech?.defaults ?? null;
+  cloudVoiceStyleMaxLength = speech?.styleMaxLength ?? 200;
+  if (elements.voicesDialog.open && elements.voicesTabs.childElementCount === 0) {
+    renderCloudVoicesDialog();
+  }
+  updateSelectionSpeechProvider();
+}
+
+function updateSelectionSpeechProvider() {
+  selectionSpeechProvider = cloudSpeechSupported && cloudSpeechEnabled ? "google" : "browser";
+  renderSelectionSpeechControls();
+  renderCloudSpeechControls();
+}
+
+function renderCloudSpeechControls() {
+  const checkbox = elements.voicesCloudEnabled;
+  checkbox.checked = cloudSpeechSupported && cloudSpeechEnabled;
+  checkbox.disabled = !cloudSpeechSupported;
+  elements.voicesCloudToggle.title = cloudSpeechSupported ? cloudSpeechOnTitle : cloudSpeechNotSetTitle;
+  elements.voicesCloudToggle.classList.toggle("is-disabled", !cloudSpeechSupported);
+  for (const control of elements.voicesSections.querySelectorAll("input")) {
+    control.disabled = !cloudSpeechSupported;
+  }
+  for (const sample of elements.voicesSections.querySelectorAll(".voice-sample")) {
+    sample.disabled = !(cloudSpeechSupported && cloudSpeechEnabled);
+  }
+  elements.voicesReset.disabled = !cloudSpeechSupported;
+}
+
+function readCloudSpeechPreference() {
+  try {
+    return window.localStorage.getItem(cloudSpeechStorageKey) !== "false";
+  } catch (error) {
+    console.warn("Unable to restore the Cloud TTS preference", error);
+    return true;
+  }
+}
+
+function setCloudSpeechEnabled(enabled) {
+  cloudSpeechEnabled = enabled;
+  try {
+    window.localStorage.setItem(cloudSpeechStorageKey, String(enabled));
+  } catch (error) {
+    console.warn("Unable to save the Cloud TTS preference; it may reset after a refresh", error);
+  }
+}
+
+// Only the choices the user changes are saved, so server defaults still apply to everything else.
+function readCloudVoiceOverrides() {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(cloudVoiceStorageKey) ?? "null");
+    return stored !== null && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  } catch (error) {
+    console.warn("Unable to restore the Voices choice", error);
+    return {};
+  }
+}
+
+function readCloudVoicePreferences() {
+  const overrides = readCloudVoiceOverrides();
+  return Object.fromEntries(Object.entries(cloudVoiceDefaults ?? {}).map(([language, defaults]) => {
+    const saved = overrides[language] ?? {};
+    const voice = cloudVoiceOptions.some((option) => option.name === saved.voice) ? saved.voice : defaults.voice;
+    const style = isValidCloudVoiceStyle(saved.style) ? saved.style : defaults.style;
+    return [language, { voice, style }];
+  }));
+}
+
+function isValidCloudVoiceStyle(value) {
+  return typeof value === "string" &&
+    [...value].length <= cloudVoiceStyleMaxLength &&
+    !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function readCloudVoiceChoice(language) {
+  return readCloudVoicePreferences()[language];
+}
+
+function saveCloudVoiceOverrides(overrides) {
+  try {
+    window.localStorage.setItem(cloudVoiceStorageKey, JSON.stringify(overrides));
+  } catch (error) {
+    console.warn("Unable to save the Voices choice; it may reset after a refresh", error);
+    setVoicesStatus("This choice could not be saved, so it may reset after a refresh.", true);
+  }
+}
+
+function updateCloudVoiceChoice(language, changes) {
+  const overrides = readCloudVoiceOverrides();
+  overrides[language] = { ...overrides[language], ...changes };
+  saveCloudVoiceOverrides(overrides);
+}
+
+function normalizeCloudVoiceStyle(value) {
+  return value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+}
+
+function renderCloudVoicesDialog() {
+  setVoicesStatus("");
+  const preferences = readCloudVoicePreferences();
+  const languages = Object.keys(preferences);
+  elements.voicesTabs.replaceChildren(...languages.map((language) => renderCloudVoiceTab(language)));
+  elements.voicesSections.replaceChildren(
+    ...languages.map((language) => renderCloudVoicePanel(language, preferences[language]))
+  );
+  selectCloudVoiceTab(languages[0]);
+  renderCloudSpeechControls();
+}
+
+function renderCloudVoiceTab(language) {
+  const tab = document.createElement("button");
+  tab.type = "button";
+  tab.id = `voices-tab-${language}`;
+  tab.className = "voices-tab";
+  tab.dataset.language = language;
+  tab.setAttribute("role", "tab");
+  tab.setAttribute("aria-controls", `voices-panel-${language}`);
+  tab.textContent = cloudVoiceLanguageNames[language];
+  return tab;
+}
+
+function selectCloudVoiceTab(language, { focus = false } = {}) {
+  for (const tab of elements.voicesTabs.querySelectorAll('[role="tab"]')) {
+    const selected = tab.dataset.language === language;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    if (selected && focus) {
+      tab.focus();
+    }
+  }
+  for (const panel of elements.voicesSections.querySelectorAll('[role="tabpanel"]')) {
+    panel.hidden = panel.dataset.language !== language;
+  }
+}
+
+function renderCloudVoicePanel(language, choice) {
+  const panel = document.createElement("div");
+  panel.id = `voices-panel-${language}`;
+  panel.className = "voices-panel";
+  panel.dataset.language = language;
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("aria-labelledby", `voices-tab-${language}`);
+  const list = document.createElement("div");
+  list.className = "voices-list";
+  list.append(...cloudVoiceOptions.map((voiceOption) => renderCloudVoiceRow(language, voiceOption, choice)));
+  const toneTitle = document.createElement("span");
+  toneTitle.textContent = "Tone (optional)";
+  const tone = document.createElement("input");
+  tone.type = "text";
+  tone.maxLength = cloudVoiceStyleMaxLength;
+  tone.placeholder = "for example, calm and warm";
+  tone.value = choice.style;
+  tone.dataset.language = language;
+  const toneLabel = document.createElement("label");
+  toneLabel.className = "voice-style";
+  toneLabel.append(toneTitle, tone);
+  panel.append(list, toneLabel);
+  return panel;
+}
+
+function renderCloudVoiceRow(language, voiceOption, choice) {
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = `voice-${language}`;
+  radio.value = voiceOption.name;
+  radio.checked = voiceOption.name === choice.voice;
+  radio.dataset.language = language;
+  const name = document.createElement("span");
+  name.className = "voice-name";
+  name.textContent = voiceOption.name;
+  const character = document.createElement("span");
+  character.className = "voice-character";
+  character.textContent = voiceOption.character;
+  const label = document.createElement("label");
+  label.append(radio, name, character);
+  const sample = document.createElement("button");
+  sample.type = "button";
+  sample.className = "secondary-button voice-sample";
+  sample.textContent = "Play";
+  sample.dataset.language = language;
+  sample.dataset.voice = voiceOption.name;
+  sample.setAttribute("aria-label", `Play ${cloudVoiceLanguageNames[language]} sample with ${voiceOption.name}`);
+  const line = document.createElement("div");
+  line.className = "voice-option";
+  line.append(label, sample);
+  const feedback = document.createElement("p");
+  feedback.className = "voice-feedback";
+  feedback.setAttribute("role", "status");
+  const row = document.createElement("div");
+  row.className = "voice-row";
+  row.append(line, feedback);
+  return row;
+}
+
+function setVoicesStatus(message, isError = false) {
+  elements.voicesStatus.textContent = message;
+  elements.voicesStatus.classList.toggle("is-error", isError);
+}
+
+function setVoiceFeedback(feedback, message, isError = false) {
+  feedback.textContent = message;
+  feedback.classList.toggle("is-error", isError);
+}
+
+function clearVoiceFeedback() {
+  for (const feedback of elements.voicesSections.querySelectorAll(".voice-feedback")) {
+    setVoiceFeedback(feedback, "");
+  }
+}
+
+async function playCloudVoiceSample(language, voice, style, feedback) {
+  const AudioContextConstructor = window.AudioContext ?? window.webkitAudioContext;
+  if (typeof AudioContextConstructor !== "function") {
+    setVoiceFeedback(feedback, "Samples need a browser with Web Audio support.", true);
+    return;
+  }
+  stopSelectionSpeech();
+  stopCloudVoiceSample();
+  const generation = cloudVoiceSampleGeneration;
+  // Created inside the click handler, which browsers require before audio can play.
+  try {
+    speechAudioContext ??= new AudioContextConstructor();
+  } catch {
+    setVoiceFeedback(feedback, cloudVoiceSampleFailedMessage, true);
+    return;
+  }
+  if (speechAudioContext.state === "suspended") {
+    void speechAudioContext.resume();
+  }
+  const audioContext = speechAudioContext;
+  const key = JSON.stringify([language, voice, style]);
+  let buffer = cloudVoiceSamples.get(key);
+  if (!buffer) {
+    const controller = new AbortController();
+    cloudVoiceSampleController = controller;
+    const timer = window.setTimeout(() => controller.abort(), cloudVoiceSampleTimeoutMs);
+    setVoiceFeedback(feedback, "Loading the sample…");
+    try {
+      const response = await fetch("/api/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: cloudVoiceSampleText[language], language, voice, style }),
+        signal: controller.signal
+      });
+      if (!response.ok) {
+        throw new Error(`Speech request failed with status ${response.status}`);
+      }
+      buffer = await audioContext.decodeAudioData(await response.arrayBuffer());
+    } catch (error) {
+      if (generation === cloudVoiceSampleGeneration) {
+        console.error("Voice sample failed", error);
+        setVoiceFeedback(feedback, cloudVoiceSampleFailedMessage, true);
+      }
+      return;
+    } finally {
+      window.clearTimeout(timer);
+    }
+    if (generation !== cloudVoiceSampleGeneration) {
+      return;
+    }
+    rememberCloudVoiceSample(key, buffer);
+  }
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audioContext.destination);
+  source.onended = () => {
+    if (cloudVoiceSampleSource === source) {
+      cloudVoiceSampleSource = null;
+      setVoiceFeedback(feedback, "");
+    }
+  };
+  source.start();
+  cloudVoiceSampleSource = source;
+  setVoiceFeedback(feedback, "");
+}
+
+function stopCloudVoiceSample() {
+  cloudVoiceSampleGeneration += 1;
+  cloudVoiceSampleController?.abort();
+  cloudVoiceSampleController = null;
+  const source = cloudVoiceSampleSource;
+  cloudVoiceSampleSource = null;
+  if (source) {
+    source.onended = null;
+    try {
+      source.stop();
+    } catch {
+      // The sample already ended.
+    }
+  }
+  clearVoiceFeedback();
+}
+
+function rememberCloudVoiceSample(key, buffer) {
+  cloudVoiceSamples.set(key, buffer);
+  if (cloudVoiceSamples.size > cloudVoiceSampleLimit) {
+    cloudVoiceSamples.delete(cloudVoiceSamples.keys().next().value);
+  }
 }
 
 function paintMessageSelectionHighlight(body, range) {
@@ -7855,6 +8283,7 @@ async function refreshSessions() {
     }
   }
   state.capabilities = result.capabilities ?? state.capabilities;
+  applySpeechCapability();
   applyTerminalCapability();
   state.newSessionDefaults = result.newSessionDefaults ?? state.newSessionDefaults;
   state.nativeMessageHistoryAvailable =
@@ -9601,6 +10030,7 @@ function connectEvents() {
     state.requestScope = data.requestScope;
     applyBranding(data.brandName, data.brandInitial);
     state.capabilities = data.capabilities ?? state.capabilities;
+    applySpeechCapability();
     applyTerminalCapability();
     state.projectsDirectory = data.projectsDirectory ?? "";
     state.newSessionDefaults = data.newSessionDefaults ?? state.newSessionDefaults;
@@ -10154,11 +10584,79 @@ elements.keepAwake.addEventListener("click", () => {
   screenWakeLock.error = null;
   void updateScreenWakeLock();
 });
+elements.voicesOpen.addEventListener("click", () => {
+  renderCloudVoicesDialog();
+  elements.voicesDialog.showModal();
+});
+elements.voicesCloudEnabled.addEventListener("change", () => {
+  // Stopping first also aborts a request already sent to Google.
+  stopSelectionSpeech();
+  stopCloudVoiceSample();
+  setCloudSpeechEnabled(elements.voicesCloudEnabled.checked);
+  updateSelectionSpeechProvider();
+});
+elements.voicesTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest('[role="tab"]');
+  if (tab) {
+    selectCloudVoiceTab(tab.dataset.language);
+  }
+});
+elements.voicesTabs.addEventListener("keydown", (event) => {
+  const tabs = Array.from(elements.voicesTabs.querySelectorAll('[role="tab"]'));
+  const index = tabs.indexOf(event.target);
+  const next = {
+    ArrowRight: (index + 1) % tabs.length,
+    ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+    Home: 0,
+    End: tabs.length - 1
+  }[event.key];
+  if (index < 0 || next === undefined) {
+    return;
+  }
+  event.preventDefault();
+  selectCloudVoiceTab(tabs[next].dataset.language, { focus: true });
+});
+elements.voicesSections.addEventListener("change", (event) => {
+  if (event.target.matches('input[type="radio"]')) {
+    updateCloudVoiceChoice(event.target.dataset.language, { voice: event.target.value });
+  }
+});
+elements.voicesSections.addEventListener("input", (event) => {
+  if (event.target.matches('input[type="text"]')) {
+    updateCloudVoiceChoice(event.target.dataset.language, { style: normalizeCloudVoiceStyle(event.target.value) });
+  }
+});
+elements.voicesSections.addEventListener("click", (event) => {
+  const sample = event.target.closest(".voice-sample");
+  if (!sample || sample.disabled) {
+    return;
+  }
+  const tone = sample.closest(".voices-panel").querySelector('input[type="text"]');
+  void playCloudVoiceSample(
+    sample.dataset.language,
+    sample.dataset.voice,
+    normalizeCloudVoiceStyle(tone.value),
+    sample.closest(".voice-row").querySelector(".voice-feedback")
+  );
+});
+elements.voicesReset.addEventListener("click", () => {
+  stopCloudVoiceSample();
+  saveCloudVoiceOverrides({});
+  renderCloudVoicesDialog();
+});
+elements.voicesDone.addEventListener("click", () => {
+  elements.voicesDialog.close();
+});
+elements.voicesDialog.addEventListener("close", () => {
+  stopCloudVoiceSample();
+  setVoicesStatus("");
+});
 renderVoiceInputControl();
 initializeSelectionSpeech();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     stopSelectionSpeech();
+    stopCloudVoiceSample();
     void stopVoiceInput(voiceInputState.session, {
       notice: "Voice input stopped because this tab was hidden."
     });

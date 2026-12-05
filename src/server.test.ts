@@ -966,6 +966,7 @@ async function startTestServer(t: TestContext, options: {
   context?: "default" | "long_context";
   allowAll?: boolean;
   webUser?: string;
+  googleCredentials?: boolean;
   nativeSessionDelete?: boolean;
   quotaCommand?: "success" | "failure" | "missing";
   cpwCommand?: "running" | "not-running" | "missing" | "restarts";
@@ -1025,6 +1026,16 @@ async function startTestServer(t: TestContext, options: {
     );
   }
 
+  const googleCredentialsPath = path.join(directory, "google-tts-service-account.json");
+  if (options.googleCredentials) {
+    await writeFile(googleCredentialsPath, JSON.stringify({
+      type: "service_account",
+      project_id: "copilot-web-test",
+      client_email: "copilot-web-tts@example.iam.gserviceaccount.com",
+      private_key: "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n"
+    }), { mode: 0o600 });
+  }
+
   const serverEntry = fileURLToPath(new URL("./server.js", import.meta.url));
   const child = spawn(process.execPath, [serverEntry], {
     cwd: directory,
@@ -1042,6 +1053,7 @@ async function startTestServer(t: TestContext, options: {
         : fakeCpwCommand,
       COPILOT_ALLOW_ALL: String(options.allowAll ?? false),
       COPILOT_WEB_USER: options.webUser ?? "",
+      COPILOT_WEB_GOOGLE_TTS_CREDENTIALS: options.googleCredentials ? googleCredentialsPath : "",
       COPILOT_SDK_PATH: path.join(copilotSdk, "index.js"),
       COPILOT_NATIVE_SESSION_DELETE: String(options.nativeSessionDelete ?? false),
       TEST_MCP_COMMAND: String(options.advertiseMcp ?? true),
@@ -1708,6 +1720,38 @@ test("rejects HTTP and WebSocket requests whose Host is not the local Copilot We
 
   const socketUrl = `ws://${new URL(server.baseUrl).host}/api/terminals/unknown/socket`;
   assert.equal((await upgradeOutcome(socketUrl, { Host: "evil.example", Cookie: server.headers.Cookie }, undefined)).status, 403);
+});
+
+test("keeps Google Cloud speech off without credentials and still lists the Gemini voices", async (t) => {
+  const server = await startTestServer(t);
+  const health = await fetch(`${server.baseUrl}/api/health`, { headers: server.headers });
+  assert.equal(health.status, 200);
+  const { capabilities } = await health.json() as { capabilities: { speech: { provider: string; voices: unknown[] } } };
+  assert.equal(capabilities.speech.provider, "browser");
+  assert.equal(capabilities.speech.voices.length, 30);
+
+  const speech = await fetch(`${server.baseUrl}/api/speech`, {
+    method: "POST",
+    headers: server.headers,
+    body: JSON.stringify({ text: "Guten Morgen", language: "de" })
+  });
+  assert.equal(speech.status, 404);
+  assert.equal((await speech.json() as { code?: string }).code, "speech_not_configured");
+});
+
+test("rejects unlisted voices and multi-line tones before calling Google", async (t) => {
+  const server = await startTestServer(t, { googleCredentials: true });
+  const speak = (body: object) => fetch(`${server.baseUrl}/api/speech`, {
+    method: "POST",
+    headers: server.headers,
+    body: JSON.stringify({ text: "Guten Morgen", language: "de", ...body })
+  });
+  const unknownVoice = await speak({ voice: "Unknown" });
+  assert.equal(unknownVoice.status, 400);
+  assert.equal((await unknownVoice.json() as { code?: string }).code, "invalid_voice");
+  const multiLineTone = await speak({ style: "calm\nwarm" });
+  assert.equal(multiLineTone.status, 400);
+  assert.equal((await multiLineTone.json() as { code?: string }).code, "invalid_style");
 });
 
 test("retrieves account quota through the authenticated GitHub CLI", async (t) => {
@@ -5528,7 +5572,7 @@ test("changes view lists staged and unstaged files, stages and unstages them, re
     document.querySelector("#composer-more-menu").hidden,
     document.querySelector("#composer-more-button").getAttribute("aria-expanded"),
     Array.from(document.querySelectorAll("#composer-more-menu > button")).map((button) => button.id)
-  ]`), [false, "true", ["eye-care-toggle", "keep-awake", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]]);
+  ]`), [false, "true", ["eye-care-toggle", "keep-awake", "voices-open", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]]);
 
   await evaluate(`document.querySelector("#changes-toggle").click()`);
   await evaluate(`document.querySelector("#repository-tab-changes").click()`);
@@ -8259,6 +8303,279 @@ const mockSpeechSynthesis = `
   };
   Object.defineProperty(window, "speechSynthesis", { configurable: true, value: speechSynthesisMock });
 `;
+
+const mockGoogleSpeech = `
+  window.googleSpeechTest = { requests: [], responses: [], sources: [] };
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (String(input) !== "/api/speech") {
+      return originalFetch(input, init);
+    }
+    window.googleSpeechTest.requests.push(JSON.parse(init.body));
+    const status = window.googleSpeechTest.responses.shift() ?? 200;
+    return Promise.resolve(new Response(new Uint8Array([1, 2, 3]), { status }));
+  };
+  window.AudioContext = class {
+    constructor() {
+      this.state = "running";
+      this.destination = {};
+    }
+    decodeAudioData(bytes) {
+      return Promise.resolve({ length: bytes.byteLength });
+    }
+    createBufferSource() {
+      const source = {
+        connect() {},
+        start() {
+          window.googleSpeechTest.sources.push(source);
+        },
+        stop() {}
+      };
+      return source;
+    }
+  };
+`;
+
+test("reads selected text through Google Cloud, follows the Cloud TTS checkbox in Voices, and falls back silently", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    googleCredentials: true,
+    historyText: "Say Guten Morgen to greet someone in the morning."
+  });
+  const { evaluate, waitFor } = await startTestBrowser(
+    t,
+    server.baseUrl,
+    `${mockSpeechSynthesis}\n${mockGoogleSpeech}`
+  );
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="session-1"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="session-1"]').click()`);
+  await waitFor(`document.querySelector('#messages').textContent.includes('Guten Morgen')`);
+  await evaluate(`
+    (() => {
+      document.querySelector("#messages").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      const body = document.querySelector(".message.assistant .message-body");
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const start = node.textContent.indexOf("Guten Morgen");
+        if (start < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, start + "Guten Morgen".length);
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+        document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+        return;
+      }
+    })()
+  `);
+  await waitFor(`!document.querySelector("#selection-actions").hidden`);
+  await waitFor(`document.querySelector("#speak-selection-de").dataset.provider === "google"`);
+  assert.match(String(await evaluate(`document.querySelector("#speak-selection-de").title`)), /Google Cloud voice/);
+
+  await evaluate(`document.querySelector("#speak-selection-de").click()`);
+  await waitFor(`window.googleSpeechTest.sources.length === 1`);
+  assert.deepEqual(await evaluate(`window.googleSpeechTest.requests`), [{ text: "Guten Morgen", language: "de", voice: "Achird", style: "Clear, natural, patient, conversational and learner-friendly." }]);
+  assert.equal(await evaluate(`document.querySelector("#speak-selection-de").dataset.state`), "speaking");
+  assert.equal(await evaluate(`window.speechSynthesisTest.spoken.length`), 0);
+  await evaluate(`window.googleSpeechTest.sources[0].onended()`);
+  await waitFor(`document.querySelector("#speak-selection-de").dataset.state === "idle"`);
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  assert.equal(await evaluate(`document.querySelector("#voices-cloud-enabled").checked`), true);
+  await evaluate(`document.querySelector("#voices-cloud-enabled").click()`);
+  assert.equal(await evaluate(`document.querySelector("#voices-cloud-enabled").checked`), false);
+  await evaluate(`document.querySelector("#voices-done").click()`);
+  await waitFor(`!document.querySelector("#voices-dialog").open`);
+  assert.equal(await evaluate(`document.querySelector("#speak-selection-de").dataset.provider`), "browser");
+  assert.doesNotMatch(String(await evaluate(`document.querySelector("#speak-selection-de").title`)), /Google/);
+  await evaluate(`document.querySelector("#speak-selection-de").click()`);
+  await waitFor(`window.speechSynthesisTest.spoken.length === 1`);
+  assert.equal(await evaluate(`window.googleSpeechTest.requests.length`), 1);
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  await evaluate(`document.querySelector("#voices-cloud-enabled").click()`);
+  assert.equal(await evaluate(`document.querySelector("#voices-cloud-enabled").checked`), true);
+  await evaluate(`document.querySelector("#voices-done").click()`);
+  await waitFor(`!document.querySelector("#voices-dialog").open`);
+  await evaluate(`document.querySelector("#speak-selection-de").click()`);
+  await waitFor(`window.googleSpeechTest.sources.length === 2`);
+  await evaluate(`window.googleSpeechTest.sources[1].onended()`);
+  await waitFor(`document.querySelector("#speak-selection-de").dataset.state === "idle"`);
+
+  await evaluate(`window.googleSpeechTest.responses.push(502)`);
+  await evaluate(`document.querySelector("#speak-selection-en").click()`);
+  await waitFor(`window.speechSynthesisTest.spoken.length === 2`);
+  assert.equal(await evaluate(`window.speechSynthesisTest.spoken[1].text`), "Guten Morgen");
+  assert.equal(await evaluate(`document.querySelector("#selection-status").hidden`), true);
+});
+
+test("shows Cloud TTS as disabled with setup guidance in Voices when credentials are missing", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t);
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`document.querySelector("#voices-cloud-toggle")?.title.includes("COPILOT_WEB_GOOGLE_TTS_CREDENTIALS")`);
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  assert.deepEqual(await evaluate(`(() => {
+    const checkbox = document.querySelector("#voices-cloud-enabled");
+    return [
+      checkbox.disabled,
+      checkbox.checked,
+      document.querySelector("#voices-cloud-toggle").title,
+      document.querySelector('input[name="voice-en"]').disabled,
+      document.querySelector(".voice-sample").disabled,
+      document.querySelector("#voices-open").disabled
+    ];
+  })()`), [
+    true,
+    false,
+    "Cloud TTS is not set. Set COPILOT_WEB_GOOGLE_TTS_CREDENTIALS to a service account key file, then restart copilot-web.",
+    true,
+    true,
+    false
+  ]);
+});
+
+test("chooses Gemini voices and tone in Voices, then uses them for samples and reads", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 30_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    googleCredentials: true,
+    historyText: "Say Guten Morgen to greet someone in the morning."
+  });
+  const { evaluate, waitFor } = await startTestBrowser(
+    t,
+    server.baseUrl,
+    `${mockSpeechSynthesis}\n${mockGoogleSpeech}`
+  );
+  await waitFor(`document.querySelector("#voices-cloud-enabled")?.disabled === false`);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="session-1"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="session-1"]').click()`);
+  await waitFor(`document.querySelector('#messages').textContent.includes('Guten Morgen')`);
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  assert.equal(await evaluate(`document.querySelectorAll('input[name="voice-en"]').length`), 30);
+  assert.equal(await evaluate(`document.querySelector("#voices-cloud-enabled").checked`), true);
+  assert.equal(await evaluate(`document.querySelector("#voices-panel-en").hidden`), false);
+  assert.equal(await evaluate(`document.querySelector("#voices-panel-de").hidden`), true);
+
+  await evaluate(`document.querySelector("#voices-tab-de").click()`);
+  assert.equal(await evaluate(`document.querySelector("#voices-tab-de").getAttribute("aria-selected")`), "true");
+  assert.equal(await evaluate(`document.querySelector("#voices-panel-de").hidden`), false);
+  assert.equal(await evaluate(`document.querySelector("#voices-panel-en").hidden`), true);
+  assert.equal(await evaluate(`document.querySelector('input[name="voice-de"]:checked').value`), "Achird");
+  await evaluate(`
+    const tone = document.querySelector('#voices-panel-de input[type="text"]');
+    tone.value = "calm and warm";
+    tone.dispatchEvent(new Event("input", { bubbles: true }));
+  `);
+  await evaluate(`document.querySelector("#voices-tab-en").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))`);
+  assert.equal(await evaluate(`document.querySelector("#voices-tab-de").getAttribute("aria-selected")`), "true");
+  await evaluate(`document.querySelector("#voices-tab-de").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }))`);
+  assert.equal(await evaluate(`document.querySelector("#voices-tab-en").getAttribute("aria-selected")`), "true");
+
+  await evaluate(`document.querySelector('input[name="voice-en"][value="Zephyr"]').click()`);
+  await evaluate(`document.querySelector('button.voice-sample[data-language="en"][data-voice="Zephyr"]').click()`);
+  await waitFor(`window.googleSpeechTest.sources.length === 1`);
+  assert.deepEqual(await evaluate(`window.googleSpeechTest.requests`), [{
+    text: "Here is how I will read your selected text aloud.",
+    language: "en",
+    voice: "Zephyr",
+    style: "clear, natural and conversational"
+  }]);
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("copilot-web-cloud-voices"))`), {
+    en: { voice: "Zephyr" },
+    de: { style: "calm and warm" }
+  });
+
+  await evaluate(`document.querySelector("#voices-done").click()`);
+  await waitFor(`!document.querySelector("#voices-dialog").open`);
+  await evaluate(`
+    (() => {
+      document.querySelector("#messages").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      const body = document.querySelector(".message.assistant .message-body");
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const start = node.textContent.indexOf("Guten Morgen");
+        if (start < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, start + "Guten Morgen".length);
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+        document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+        return;
+      }
+    })()
+  `);
+  await waitFor(`!document.querySelector("#selection-actions").hidden`);
+  await waitFor(`document.querySelector("#speak-selection-de").dataset.provider === "google"`);
+  await evaluate(`document.querySelector("#speak-selection-de").click()`);
+  await waitFor(`window.googleSpeechTest.requests.length === 2`);
+  assert.deepEqual(await evaluate(`window.googleSpeechTest.requests[1]`), {
+    text: "Guten Morgen",
+    language: "de",
+    voice: "Achird",
+    style: "calm and warm"
+  });
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  await evaluate(`document.querySelector("#voices-reset").click()`);
+  assert.equal(await evaluate(`document.querySelector('input[name="voice-en"]:checked').value`), "Sulafat");
+  assert.equal(
+    await evaluate(`document.querySelector('#voices-sections input[type="text"][data-language="de"]').value`),
+    "Clear, natural, patient, conversational and learner-friendly."
+  );
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("copilot-web-cloud-voices"))`), {});
+});
+
+test("shows a failed Voices sample under its voice row in the danger color", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { googleCredentials: true });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, mockGoogleSpeech);
+  await waitFor(`document.querySelector("#voices-cloud-enabled")?.disabled === false`);
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#voices-open").click()`);
+  await waitFor(`document.querySelector("#voices-dialog").open`);
+  await evaluate(`window.googleSpeechTest.responses.push(502)`);
+  await evaluate(`document.querySelector('button.voice-sample[data-language="en"][data-voice="Zephyr"]').click()`);
+  await waitFor(`document.querySelector('button.voice-sample[data-voice="Zephyr"]')?.closest(".voice-row")?.querySelector(".voice-feedback")?.classList.contains("is-error") === true`);
+  assert.deepEqual(await evaluate(`(() => {
+    const row = document.querySelector('button.voice-sample[data-voice="Zephyr"]').closest(".voice-row");
+    const feedback = row.querySelector(".voice-feedback");
+    const probe = document.createElement("span");
+    probe.style.color = "var(--danger)";
+    document.body.append(probe);
+    const danger = getComputedStyle(probe).color;
+    probe.remove();
+    return [
+      feedback.textContent,
+      getComputedStyle(feedback).color === danger,
+      document.querySelector("#voices-status").textContent,
+      document.querySelectorAll(".voice-feedback.is-error").length
+    ];
+  })()`), ["The sample could not be played. Check the server log for details.", true, "", 1]);
+});
 
 test("reads selected text aloud in English or German with matching local voices", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
@@ -12987,7 +13304,7 @@ test("terminal opens from More actions for the selected repository and keeps its
   assert.deepEqual(await evaluate(`[
     document.querySelector("#composer-more-button").click(),
     Array.from(document.querySelectorAll("#composer-more-menu > button")).map((button) => button.id)
-  ][1]`), ["eye-care-toggle", "keep-awake", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]);
+  ][1]`), ["eye-care-toggle", "keep-awake", "voices-open", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]);
   await evaluate(`document.querySelector("#changes-toggle").click()`);
 
   await waitFor(`document.querySelector("#changes-repository").dataset.root !== undefined`);

@@ -84,6 +84,20 @@ import {
 import { createTerminalHttp, sameToken, type TerminalHttp } from "./terminal-http.js";
 import { loadTerminalRuntime } from "./terminal-runtime.js";
 import { readTerminalMaximum, TerminalManager } from "./terminal.js";
+import {
+  createGoogleSpeech,
+  isSpeechLanguage,
+  loadSpeechCredentials,
+  maximumSpeechStyleLength,
+  maximumSpeechTextBytes,
+  parseSpeechSettings,
+  speechDefaults,
+  speechVoiceOptions,
+  SpeechSettingsError,
+  SpeechUpstreamError,
+  type GoogleSpeech,
+  type SpeechSettings
+} from "./google-speech.js";
 
 const applicationVersion = "0.1.0";
 // Only this origin supplies scripts, so injected inline script cannot run. Inline styles stay allowed because
@@ -260,6 +274,19 @@ function readPort(): number {
     throw new Error("PORT must be an integer between 1 and 65535");
   }
   return value;
+}
+
+async function readGoogleSpeech(): Promise<GoogleSpeech | undefined> {
+  const credentialsPath = process.env.COPILOT_WEB_GOOGLE_TTS_CREDENTIALS?.trim();
+  delete process.env.COPILOT_WEB_GOOGLE_TTS_CREDENTIALS;
+  if (!credentialsPath) {
+    return undefined;
+  }
+  const { credentials, readableByOthers } = await loadSpeechCredentials(credentialsPath);
+  if (readableByOthers) {
+    console.warn("[speech] The credentials file is readable by other users; run chmod 600 on it.");
+  }
+  return createGoogleSpeech(credentials);
 }
 
 function readBooleanEnvironment(name: string): boolean {
@@ -1471,6 +1498,7 @@ async function readCopilotSettingsDefaults(): Promise<NewSessionDefaults> {
 async function main(): Promise<void> {
   const port = readPort();
   const branding = readBranding();
+  const googleSpeech = await readGoogleSpeech();
   const projectsDirectory = path.resolve(
     expandHome(process.env.COPILOT_PROJECTS_DIR ?? path.join(os.homedir(), "projects"))
   );
@@ -1575,7 +1603,13 @@ async function main(): Promise<void> {
         ...capabilities.sessionCapabilities,
         delete: capabilities.sessionCapabilities.delete || nativeSessionDelete
       },
-      terminal: terminalCapability
+      terminal: terminalCapability,
+      speech: {
+        provider: googleSpeech ? "google" : "browser",
+        voices: speechVoiceOptions,
+        defaults: speechDefaults,
+        styleMaxLength: maximumSpeechStyleLength
+      }
     };
   };
 
@@ -2745,6 +2779,46 @@ async function main(): Promise<void> {
         throw new HttpError(404, "Interactive terminal is disabled", "terminal_disabled");
       }
       return terminalHttp.handleApi(request, response, requestUrl);
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/speech") {
+      if (!googleSpeech) {
+        throw new HttpError(404, "Google Cloud speech is not configured", "speech_not_configured");
+      }
+      const body = await readJsonBody(request);
+      const { language, text, voice, style } = body;
+      if (!isSpeechLanguage(language)) {
+        throw new HttpError(400, "Language must be en or de", "invalid_language");
+      }
+      if (typeof text !== "string" || text.trim() === "") {
+        throw new HttpError(400, "Text must be a non-empty string", "invalid_text");
+      }
+      if (Buffer.byteLength(text, "utf8") > maximumSpeechTextBytes) {
+        throw new HttpError(413, "Selected text is too long to read aloud", "speech_text_too_long");
+      }
+      let settings: SpeechSettings;
+      try {
+        settings = parseSpeechSettings({ voice, style });
+      } catch (error) {
+        if (error instanceof SpeechSettingsError) {
+          throw new HttpError(400, error.message, error.code);
+        }
+        throw error;
+      }
+      let audio: Buffer;
+      try {
+        audio = await googleSpeech.synthesize(language, text, settings);
+      } catch (error) {
+        const upstream = error instanceof SpeechUpstreamError ? error : undefined;
+        const summary = [`status ${upstream?.status ?? "unknown"}`, upstream?.reason].filter(Boolean).join(", ");
+        console.error(`[speech] Google Cloud synthesis failed (${summary})${upstream?.detail ? `: ${upstream.detail}` : ""}`);
+        throw new HttpError(502, "Google Cloud speech request failed", "speech_upstream_error");
+      }
+      response.statusCode = 200;
+      response.setHeader("Content-Type", "audio/wav");
+      response.setHeader("Cache-Control", "no-store");
+      response.end(audio);
+      return true;
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/api/health") {

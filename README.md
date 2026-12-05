@@ -104,12 +104,17 @@ remote service.
   entries, and pruned when a conversation no longer exists.
 - Next to **Ask Copilot**, choose the **EN** or **DE** speaker to read the
   selected text aloud in English or German. Click the same speaker again to
-  stop; choosing the other one switches language. Playback uses the browser's
+  stop; choosing the other one switches language. With
+  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` set, playback uses Gemini 3.8 Flash TTS
+  on Google Cloud (Vertex AI) and the speaker shows a cloud badge, because the
+  selected text is sent to Google. Turn off **Cloud TTS** in **Voices** to use
+  local voices instead. Without the variable, playback uses the browser's
   built-in speech synthesis with a local system voice for that language
-  (preferring en-US and de-DE); it never falls back to another language or to
-  a remote/cloud voice. If no matching local voice is installed, the speaker
-  is shown as unavailable and explains why. Reading stops when you switch or
-  start a conversation, start voice input, or hide the tab.
+  (preferring en-US and de-DE); it never falls back to another language or to a
+  remote/cloud voice. If no matching local voice is installed, the speaker is
+  shown as unavailable and explains why. A Google error also plays the selection
+  with the local voice. Reading stops when you switch or start a conversation,
+  start voice input, or hide the tab.
 - Dictate into the message composer with the microphone button; interim speech
   appears as text while recording, and the cross button stops recording while
   keeping the draft. This requires browser speech-recognition support and
@@ -161,6 +166,17 @@ remote service.
   returning to the tab or refreshing retries a failed request.
   It requires a supported browser and HTTPS or localhost; unsupported browsers
   show a disabled button. Manual and company-enforced locks are unaffected.
+- **Voices…** in the **More actions** (⋯) menu, directly below **Keep awake**,
+  opens the **Voices** dialog. Its **Use Cloud TTS** checkbox turns reading
+  aloud with Gemini TTS on Google Cloud on or off. It is on by default when
+  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` is set; turning it off uses local system
+  voices and sends no selected text to Google. Without the variable, the checkbox
+  is disabled and its hover text says Cloud TTS is not set. English and German
+  each have a tab that lists the 30 prebuilt Gemini voices, with **Play** for a
+  short sample and an optional tone of up to 200 characters. Samples send their
+  text to Google, are cached for the session, and are off while Cloud TTS is
+  turned off. Choices are saved in the browser, and the server accepts only the
+  listed voice names.
 - **Eye care** in the **More actions** (⋯) menu is on by default. Its row shows a
   check or cross on the eye icon, and toggling it keeps the menu open. While it
   is on, a reminder appears every 20 minutes from
@@ -523,6 +539,9 @@ Reloading the page restores the screen of a running terminal.
   a network or used as a multi-user service.
 - The interactive terminal does not persist across server restarts, has no
   command presets or search yet, and is not supported on Windows.
+- Reading aloud with Google Cloud sends the selected text to Google, and Voices
+  samples and tone text go to Google too. Without the credentials variable, or
+  with **Cloud TTS** turned off in **Voices**, the text stays on this machine.
 - Voice dictation uses the browser's Web Speech API, not a local speech model.
   Recognition availability and language support depend on the browser, and its
   speech-recognition service may process audio remotely. Dictation stops when
@@ -623,6 +642,7 @@ retrieve quota, the composer shows a warning in place of the numbers.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `COPILOT_WEB_USER` | unset | User name used to derive the browser title and the sidebar title with its brand mark |
+| `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` | unset | Path to a service account JSON key with a `project_id` and only the Vertex AI User role (`roles/aiplatform.user`). When set, reading aloud sends the selected text to Google Cloud. Startup stops if the file is missing or invalid |
 | `PORT` | `8765` | Local HTTP port |
 | `COPILOT_HOME` | `~/.copilot` | Copilot CLI configuration directory; used to read `settings.json` |
 | `COPILOT_PROJECTS_DIR` | `~/projects` | Starting directory for new conversations |
@@ -634,6 +654,18 @@ retrieve quota, the composer shows a warning in place of the numbers.
 | `COPILOT_SDK_PATH` | auto-discovered | Optional path to the installed Copilot SDK `index.js`, used for session deletion and persisted-message history |
 | `COPILOT_WEB_EDITOR_URL` | unset | Optional **Open in editor** link template for the Repository panel, such as `idea://open?file={path}&line={line}` or `vscode://file/{path}:{line}`; must contain `{path}` and use the `idea:`, `vscode:`, `vscode-insiders:`, `cursor:`, or `zed:` scheme |
 | `COPILOT_WEB_TERMINAL_MAX` | `8` | Maximum number of interactive terminals open at once (1–32) |
+
+To read aloud with Google Cloud, enable the Vertex AI API
+(`aiplatform.googleapis.com`) on a Google Cloud project and link that project to a
+paid billing account. Google answers requests from an unlinked or ineligible project
+with a 403 that asks for an eligible paid billing account. Then create a service
+account with only the Vertex AI User role (`roles/aiplatform.user`) and download its
+JSON key. Store the key outside the repository with `chmod 600`, and set
+`COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` to its path. For the `cpw` LaunchAgent, set the
+variable in `~/.zshenv`. Each reading sends at most 20,000 bytes of selected text to
+Gemini 3.8 Flash TTS, which Google Cloud bills per generated audio, and Google's
+terms apply to that data. The server warns at startup if the key file is readable by
+other users.
 
 Session deletion is confirmation-protected in the browser. ACP deletion is
 preferred when advertised; otherwise the backend uses Copilot CLI's native

@@ -850,6 +850,17 @@ button:disabled {
   opacity: 0.55;
 }
 
+.speak-selection .cloud-badge {
+  display: none;
+  width: 11px;
+  height: 11px;
+  margin-left: -3px;
+}
+
+.speak-selection[data-provider="google"] .cloud-badge {
+  display: block;
+}
+
 .selection-action svg {
   width: 16px;
   height: 16px;
@@ -3087,6 +3098,179 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.voices-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  overflow: auto;
+}
+
+.voices-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.voices-dialog h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.voices-description {
+  margin: 9px 0 14px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.voices-cloud-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.voices-cloud-toggle.is-disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.voices-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.voices-tab {
+  margin-bottom: -1px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.voices-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.voices-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.voices-panel {
+  padding-top: 12px;
+}
+
+.voices-panel[hidden] {
+  display: none;
+}
+
+.voices-list {
+  display: grid;
+  max-height: 300px;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.voice-row {
+  display: grid;
+}
+
+.voice-feedback {
+  margin: 0 0 6px 24px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.voice-feedback:empty {
+  display: none;
+}
+
+.voice-feedback.is-error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.voice-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.voice-option label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.voice-name {
+  font-weight: 600;
+}
+
+.voice-character {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.voice-style {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.voice-style input {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: 0;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 400;
+}
+
+.voice-style input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.16);
+}
+
+.voices-status {
+  min-height: 1.3em;
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.voices-status.is-error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.voices-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .app-shell.sidebar-collapsed .brand {

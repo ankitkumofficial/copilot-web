@@ -121,6 +121,9 @@
               <rect x="7" y="7" width="10" height="10" rx="1.5"></rect>
             </svg>
             <span class="speak-language" aria-hidden="true">EN</span>
+            <svg class="cloud-badge" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M7.5 18.5h9a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 6.6 9.2 3.5 3.5 0 0 0 7.5 18.5z"></path>
+            </svg>
           </button>
           <button
             id="speak-selection-de"
@@ -137,6 +140,9 @@
               <rect x="7" y="7" width="10" height="10" rx="1.5"></rect>
             </svg>
             <span class="speak-language" aria-hidden="true">DE</span>
+            <svg class="cloud-badge" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M7.5 18.5h9a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 6.6 9.2 3.5 3.5 0 0 0 7.5 18.5z"></path>
+            </svg>
           </button>
         </div>
 
@@ -246,6 +252,14 @@
                       </svg>
                     </span>
                     <span>Keep awake</span>
+                  </button>
+                  <button id="voices-open" class="composer-more-item" type="button" aria-haspopup="dialog" title="Choose Google Cloud voices and tone, or turn Cloud TTS on or off">
+                    <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M4 7h9M17 7h3M4 17h3M11 17h9"></path>
+                      <circle cx="15" cy="7" r="2"></circle>
+                      <circle cx="9" cy="17" r="2"></circle>
+                    </svg>
+                    <span>Voices…</span>
                   </button>
                   <button id="reconnect-tools" class="composer-more-item" type="button" aria-label="Reconnect tools" title="Reload MCP connections without rerunning your prompt" disabled>
                     <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -548,6 +562,21 @@
       </form>
     </dialog>
 
+    <dialog id="voices-dialog" class="voices-dialog" aria-labelledby="voices-title" aria-describedby="voices-description">
+      <h2 id="voices-title">Voices</h2>
+      <p id="voices-description" class="voices-description">Choose a Gemini voice and an optional tone for each language. Reading aloud and samples send the selected text to Google Cloud.</p>
+      <label id="voices-cloud-toggle" class="voices-cloud-toggle">
+        <input id="voices-cloud-enabled" type="checkbox" disabled>
+        <span>Use Cloud TTS</span>
+      </label>
+      <div id="voices-tabs" class="voices-tabs" role="tablist" aria-label="Language"></div>
+      <div id="voices-sections"></div>
+      <p id="voices-status" class="voices-status" role="status"></p>
+      <div class="voices-actions">
+        <button id="voices-reset" class="secondary-button" type="button">Reset voices</button>
+        <button id="voices-done" class="send-button" type="button">Done</button>
+      </div>
+    </dialog>
     <dialog id="image-preview-dialog" class="image-preview-dialog" aria-label="File preview">
       <form method="dialog" class="image-preview-content">
         <button class="image-preview-close" type="submit" value="close" aria-label="Close file preview" title="Close file preview">×</button>
