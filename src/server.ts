@@ -34,6 +34,7 @@ import {
   type SessionSetup,
   type SessionInfo
 } from "./acp.js";
+import { readRepositoryAgentMetadata } from "./agent-hints.js";
 import {
   applyNativeMessageEvent,
   CopilotHistoryReader,
@@ -1622,7 +1623,7 @@ async function main(): Promise<void> {
   const repositoryRecordWrites = new SerialTaskQueue();
   const gitIndexWrites = new SerialTaskQueue();
   const filePreviewWrites = new SerialTaskQueue();
-  const replayingSessions = new Map<string, JsonObject[]>();
+  const replayingSessions = new Map<string, JsonObject[] | null>();
   const fallbackReplayTails = new Map<string, JsonObject[]>();
   const busySessions = new Map<string, BusyPrompt>();
   const nativeMessageStates = new Map<string, NativeMessageCollection>();
@@ -2498,7 +2499,8 @@ async function main(): Promise<void> {
       return;
     }
     if (event.phase === "start") {
-      replayingSessions.set(sessionId, []);
+      // Reloading just the agent list must not discard live activity already in the cache.
+      replayingSessions.set(sessionId, event.preserveReplay ? null : []);
       return;
     }
     const replay = replayingSessions.get(sessionId);
@@ -2548,6 +2550,7 @@ async function main(): Promise<void> {
     const activePrompt = !replaying && sessionId
       ? busySessions.get(sessionId)
       : undefined;
+    const update = isRecord(event.params.update) ? event.params.update : undefined;
     const updateParams = replaying ? event.params : {
       ...event.params,
       updateScope: requestScope,
@@ -2557,15 +2560,18 @@ async function main(): Promise<void> {
         ? { afterMessageId: activePrompt.lastVisibleNativeMessageId }
         : {})
     };
-    if (sessionId) {
-      const replay = replayingSessions.get(sessionId) ?? sessionReplayCache.get(sessionId) ?? [];
-      appendReplayUpdate(replay, updateParams);
-      retainReplay(sessionId, replay, !replaying);
+    if (sessionId && update?.sessionUpdate !== "config_option_update") {
+      const replay = replaying
+        ? replayingSessions.get(sessionId)
+        : sessionReplayCache.get(sessionId) ?? [];
+      if (replay) {
+        appendReplayUpdate(replay, updateParams);
+        retainReplay(sessionId, replay, !replaying);
+      }
     }
     if (replaying) {
       return;
     }
-    const update = isRecord(event.params.update) ? event.params.update : undefined;
     if (sessionId && update && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
       observeFileEdit(sessionId, (edits) => observeToolUpdate(edits, update));
     }
@@ -2904,16 +2910,16 @@ async function main(): Promise<void> {
       }
       const model = requestedModel?.trim() ?? newSessionDefaults.model;
       const requestedRepository = requestUrl.searchParams.get("repository");
-      const setup = await acp.discoverConfig(
-        context,
-        model,
-        requestedRepository === null ? undefined : await resolveAllowedRepository(requestedRepository)
-      );
+      const directory = requestedRepository === null
+        ? projectsDirectory
+        : await resolveAllowedRepository(requestedRepository);
+      const setup = await acp.discoverConfig(context, model, directory);
       jsonResponse(response, 200, {
         brandName: branding.brandName,
         brandInitial: branding.brandInitial,
         context,
         configOptions: setup.configOptions,
+        ...await readRepositoryAgentMetadata(directory, setup.configOptions),
         models: setup.models,
         modes: setup.modes,
         newSessionDefaults
@@ -3029,6 +3035,7 @@ async function main(): Promise<void> {
           Object.keys(configOverrides).length > 0 ? configOverrides : undefined,
           fallbackConfigIds
         );
+        const agentMetadata = await readRepositoryAgentMetadata(directory, setup.configOptions);
         const session: SessionInfo = {
           sessionId: setup.sessionId,
           cwd: directory,
@@ -3054,6 +3061,7 @@ async function main(): Promise<void> {
           session: sessionView,
           context,
           configOptions: setup.configOptions,
+          ...agentMetadata,
           models: setup.models,
           modes: setup.modes,
           nativeMessageHistoryAvailable: copilotHistory.available,
@@ -3495,8 +3503,9 @@ async function main(): Promise<void> {
             persistenceWarnings = replacement.persistenceWarnings;
             return loaded;
           }, true);
-          ensureSessionAvailable(setup.sessionId);
         }
+        const agentMetadata = await readRepositoryAgentMetadata(session.cwd, setup.configOptions);
+        ensureSessionAvailable(setup.sessionId);
         const sessionView = {
           ...withSessionActivity(session),
           context
@@ -3586,6 +3595,7 @@ async function main(): Promise<void> {
           updateSequence,
           context,
           configOptions: setup.configOptions,
+          ...agentMetadata,
           models: setup.models,
           modes: setup.modes,
           busy,
@@ -3898,9 +3908,13 @@ async function main(): Promise<void> {
         sessionId,
         repositoryRecordFrom({ ...repositoryRecords.get(sessionId), choice: directory })
       );
+      const configOptions = acp.getConfigOptions(sessionId);
+      const agentMetadata = await readRepositoryAgentMetadata(directory, configOptions);
+      ensureSessionAvailable(sessionId);
       jsonResponse(response, 200, {
         session: withSessionActivity(session),
-        configOptions: acp.getConfigOptions(sessionId)
+        configOptions,
+        ...agentMetadata
       });
       return true;
     }

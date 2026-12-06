@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, constants, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { SerialTaskQueue } from "./persistence.js";
@@ -76,7 +76,7 @@ interface ManagedSessionUpdateEvent {
 }
 
 type SessionReplayEvent = { sessionId: string } & (
-  | { phase: "start" }
+  | { phase: "start"; preserveReplay?: boolean }
   | { phase: "complete"; succeeded: boolean }
 );
 
@@ -164,6 +164,39 @@ function hasOwn(value: JsonObject, key: string): boolean {
 
 function supportsCapability(value: unknown): boolean {
   return value !== undefined && value !== null && value !== false;
+}
+
+export const repositoryAgentFolder = ".github/agents";
+
+export async function listRepositoryAgentFiles(cwd: string): Promise<string[]> {
+  const directory = path.join(cwd, repositoryAgentFolder);
+  try {
+    const entries = await readdir(directory, { recursive: true, withFileTypes: true });
+    return entries
+      .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
+      .map((entry) => path.relative(directory, path.join(entry.parentPath, entry.name)))
+      .sort();
+  } catch (error) {
+    if (isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+async function repositoryAgentFiles(cwd: string): Promise<string | undefined> {
+  try {
+    const files = await listRepositoryAgentFiles(cwd);
+    // Detect permission changes without reopening the session for hint-only edits.
+    const readable = await Promise.all(files.map((file) => (
+      access(path.join(cwd, repositoryAgentFolder, file), constants.R_OK).then(() => true, () => false)
+    )));
+    return JSON.stringify([files, readable]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[agents] Unable to list profiles in ${cwd}: ${message}`);
+    return undefined;
+  }
 }
 
 export class AcpConnection {
@@ -301,7 +334,7 @@ export class AcpConnection {
     return setup;
   }
 
-  public async loadSession(session: SessionInfo): Promise<SessionSetup> {
+  public async loadSession(session: SessionInfo, preserveReplay = false): Promise<SessionSetup> {
     await this.start();
     if (!this.getCapabilities().loadSession) {
       throw new AcpError("This Copilot CLI does not support loading sessions");
@@ -317,7 +350,7 @@ export class AcpConnection {
     if (existingLoad) {
       return existingLoad;
     }
-    const load = this.loadSessionInternal(session);
+    const load = this.loadSessionInternal(session, preserveReplay);
     this.loadingSessions.set(session.sessionId, load);
     try {
       return await load;
@@ -683,8 +716,12 @@ export class AcpConnection {
     this.resetProcessState();
   }
 
-  private async loadSessionInternal(session: SessionInfo): Promise<SessionSetup> {
-    this.events.emit("sessionReplay", { sessionId: session.sessionId, phase: "start" });
+  private async loadSessionInternal(session: SessionInfo, preserveReplay: boolean): Promise<SessionSetup> {
+    this.events.emit("sessionReplay", {
+      sessionId: session.sessionId,
+      phase: "start",
+      ...(preserveReplay ? { preserveReplay } : {})
+    });
     let succeeded = false;
     try {
       const result = await this.sendRequest<unknown>("session/load", {
@@ -1086,6 +1123,7 @@ export class AcpConnectionManager {
   private readonly allowAll: boolean;
   private readonly connections = new Map<string, AcpConnection>();
   private readonly sessionConnections = new Map<string, AcpConnection>();
+  private readonly sessionAgentFiles = new Map<string, string | undefined>();
   private readonly sessionConfigPreferences = new Map<string, Map<string, string | boolean>>();
   private readonly sessionContextPreferences = new Map<string, ContextTier>();
   private readonly preferencesPath: string | undefined;
@@ -1093,7 +1131,7 @@ export class AcpConnectionManager {
     ((model: string) => Promise<string | undefined> | undefined) | undefined;
   private readonly preferenceWrites = new SerialTaskQueue();
   private preferencesLoad: Promise<void> | undefined;
-  private readonly profileDefaults = new Map<string, SessionSetup>();
+  private readonly profileDefaults = new Map<string, { setup: SessionSetup; agentFiles: string }>();
   private readonly unpromptedSessions = new Set<string>();
   private readonly replacedSessions = new Set<string>();
   private readonly promptingSessions = new Set<string>();
@@ -1159,12 +1197,12 @@ export class AcpConnectionManager {
     model?: string,
     cwd = this.cwd
   ): Promise<SessionSetup> {
-    // The CLI reads agent files per session folder, so only the default folder's options are cached.
-    const cacheable = cwd === this.cwd;
+    // Repository previews already use a fresh session; cache only the default folder's options.
+    const agentFiles = cwd === this.cwd ? await repositoryAgentFiles(cwd) : undefined;
     const key = this.connectionKey(context, model);
-    const cached = cacheable ? this.profileDefaults.get(key) : undefined;
-    if (cached) {
-      return cached;
+    const cached = this.profileDefaults.get(key);
+    if (cached && cached.agentFiles === agentFiles) {
+      return cached.setup;
     }
 
     const connection = await this.getConnection(context, model);
@@ -1176,8 +1214,8 @@ export class AcpConnectionManager {
         setup,
         model === undefined ? undefined : { model }
       );
-      if (cacheable) {
-        this.profileDefaults.set(key, configuredSetup);
+      if (agentFiles !== undefined) {
+        this.profileDefaults.set(key, { setup: configuredSetup, agentFiles });
       }
       return configuredSetup;
     } finally {
@@ -1197,6 +1235,7 @@ export class AcpConnectionManager {
     if (model !== undefined && typeof model !== "string") {
       throw new AcpError("Model must be a string");
     }
+    const agentFiles = await repositoryAgentFiles(cwd);
     const connection = await this.getConnection(context, model);
     const setup = await connection.newSession(cwd);
     try {
@@ -1213,6 +1252,7 @@ export class AcpConnectionManager {
         connection.context
       );
       this.sessionConnections.set(configuredSetup.sessionId, connection);
+      this.sessionAgentFiles.set(configuredSetup.sessionId, agentFiles);
       return configuredSetup;
     } catch (error) {
       if (!this.stopping && connection.getCapabilities().sessionCapabilities.close) {
@@ -1245,12 +1285,20 @@ export class AcpConnectionManager {
       typeof preferredModel === "string" ? preferredModel : undefined
     );
     const previousConnection = this.sessionConnections.get(session.sessionId);
-    // Unprompted ACP sessions have no persisted history to load in another process.
+    const alreadyLoaded = connection.isSessionLoaded(session.sessionId);
+    const agentFiles = await repositoryAgentFiles(session.cwd);
+    const reopenForAgents = agentFiles !== undefined && alreadyLoaded &&
+      connection.getCapabilities().sessionCapabilities.close &&
+      this.sessionAgentFiles.get(session.sessionId) !== agentFiles;
+    // An unprompted session has no persisted history to reopen.
     const replaceSession = this.unpromptedSessions.has(session.sessionId) &&
-      previousConnection !== connection;
+      (previousConnection !== connection || reopenForAgents);
+    if (reopenForAgents && !replaceSession) {
+      await connection.closeSession(session.sessionId);
+    }
     const setup = replaceSession
       ? await connection.newSession(session.cwd)
-      : await connection.loadSession(session);
+      : await connection.loadSession(session, reopenForAgents);
     try {
       const configuredSetup = await this.applySessionConfig(
         connection,
@@ -1274,6 +1322,9 @@ export class AcpConnectionManager {
         this.unpromptedSessions.add(restoredSetup.sessionId);
       }
       this.sessionConnections.set(restoredSetup.sessionId, connection);
+      if (!alreadyLoaded || reopenForAgents) {
+        this.sessionAgentFiles.set(restoredSetup.sessionId, agentFiles);
+      }
       this.rememberSessionConfig(
         restoredSetup.sessionId,
         restoredSetup.configOptions,
@@ -1405,6 +1456,7 @@ export class AcpConnectionManager {
 
   public forgetSession(sessionId: string): void {
     this.sessionConnections.delete(sessionId);
+    this.sessionAgentFiles.delete(sessionId);
     const hadPreferences = this.sessionConfigPreferences.delete(sessionId);
     const hadContext = this.sessionContextPreferences.delete(sessionId);
     this.unpromptedSessions.delete(sessionId);
@@ -1442,6 +1494,7 @@ export class AcpConnectionManager {
     await this.preferenceWrites.flush();
     this.connections.clear();
     this.sessionConnections.clear();
+    this.sessionAgentFiles.clear();
     this.sessionConfigPreferences.clear();
     this.sessionContextPreferences.clear();
     this.profileDefaults.clear();

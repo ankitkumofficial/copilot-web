@@ -262,6 +262,8 @@ function createConversationState(sessionId = null) {
     currentToolGroupKey: null,
     toolGroupCounter: 0,
     configOptions: [],
+    agentHints: {},
+    agentFileErrors: [],
     configOverrides: {},
     sessionContext: null,
     activeSessionIsNew: false,
@@ -1369,12 +1371,16 @@ async function changeWorkingDirectory(sessionId, directory, { announce = true } 
   }
   upsertSession(result.session);
   savePendingWorkingDirectoryNote(sessionId, result.session.cwd);
-  const conversation = activeConversation();
-  if (conversation?.sessionId === sessionId && Array.isArray(result.configOptions)) {
+  const conversation = conversationState(sessionId, false);
+  if (conversation && Array.isArray(result.configOptions)) {
     conversation.configOptions = result.configOptions;
-    renderConfigurationControls();
+    conversation.agentHints = result.agentHints ?? {};
+    conversation.agentFileErrors = result.agentFileErrors ?? [];
+    if (isActiveConversation(conversation)) {
+      renderConfigurationControls();
+    }
   }
-  if (announce && conversation?.sessionId === sessionId) {
+  if (announce && conversation && isActiveConversation(conversation)) {
     addMessage(
       "system",
       `Working directory changed to ${result.session.cwd}. Relative paths and shell commands now run there. Copilot will be told in your next message, and files outside this directory may require permission.`,
@@ -1556,17 +1562,18 @@ function canReloadMcp(conversation) {
 
 function renderAgentMenu(option, conversation) {
   const values = configOptionValues(option);
-  elements.agentToggle.hidden = values.length === 0;
-  if (values.length === 0) {
+  const errors = conversation?.agentFileErrors ?? [];
+  elements.agentToggle.hidden = values.length === 0 && errors.length === 0;
+  if (elements.agentToggle.hidden) {
     elements.agentOptions.replaceChildren();
     setAgentOptionsExpanded(false);
     return;
   }
-  const selected = String(option.currentValue);
+  const selected = option ? String(option.currentValue) : "";
   const locked = !conversation || conversation.busy || conversation.loading || conversation.configurationBusy;
-  elements.agentCurrent.textContent = values.find((value) => value.value === selected)?.name ?? selected;
+  elements.agentCurrent.textContent = values.find((value) => value.value === selected)?.name ?? (selected || "Copilot");
   elements.agentToggle.disabled = locked;
-  elements.agentOptions.replaceChildren(...values.map((value) => {
+  const choices = values.map((value) => {
     const button = elements.agentOptionTemplate.content.firstElementChild.cloneNode(true);
     button.dataset.value = value.value;
     button.setAttribute("aria-pressed", String(value.value === selected));
@@ -1576,7 +1583,19 @@ function renderAgentMenu(option, conversation) {
       button.title = value.description;
     }
     return button;
-  }));
+  });
+  const unavailable = errors.map(({ file, message }) => {
+    const row = document.createElement("span");
+    row.className = "composer-more-agent-error";
+    row.title = message;
+    const button = elements.agentOptionTemplate.content.firstElementChild.cloneNode(true);
+    button.disabled = true;
+    button.setAttribute("aria-label", `${file}: ${message}`);
+    button.querySelector("span").textContent = file;
+    row.append(button);
+    return row;
+  });
+  elements.agentOptions.replaceChildren(...choices, ...unavailable);
 }
 
 function renderConfigurationControls() {
@@ -1587,6 +1606,7 @@ function renderConfigurationControls() {
   renderConfigSelect(elements.modelSelect, model, "Unavailable", conversation);
   renderConfigSelect(elements.reasoningSelect, reasoning, "Unavailable", conversation);
   renderAgentMenu(findConfigOption(["agent"], "_agent", configuration), conversation);
+  renderPromptPlaceholder(conversation);
   elements.contextSelect.value = conversation?.messages.length === 0
     ? state.selectedContext
     : conversation?.sessionContext ?? state.selectedContext;
@@ -1600,6 +1620,8 @@ function renderConfigurationControls() {
 
 function applySessionSetup(result, context, conversation = activeConversation() ?? state.composer) {
   conversation.configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
+  conversation.agentHints = result.agentHints ?? conversation.agentHints;
+  conversation.agentFileErrors = result.agentFileErrors ?? conversation.agentFileErrors;
   conversation.sessionContext = typeof result.context === "string" ? result.context : context;
   renderConfigurationControls();
 }
@@ -1639,6 +1661,10 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false, { re
   }
   const query = params.toString() ? `?${params}` : "";
   composer.configOptions = loadingComposerDefaults ? [] : retainedConfigOptions;
+  if (repositoryChanged) {
+    composer.agentHints = {};
+    composer.agentFileErrors = [];
+  }
   composer.configRepository = repository;
   if (loadingComposerDefaults) {
     composer.configurationBusy = true;
@@ -1684,6 +1710,8 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false, { re
       ),
       composer.configOverrides
     );
+    composer.agentHints = result.agentHints ?? {};
+    composer.agentFileErrors = result.agentFileErrors ?? [];
     renderConfigurationControls();
     return true;
   } catch (error) {
@@ -2997,9 +3025,26 @@ function renderSelectionList() {
     card.append(open, remove);
     elements.selectionList.append(card);
   }
-  elements.input.placeholder = conversation.selections.length > 0
+  renderPromptPlaceholder(conversation);
+}
+
+function renderPromptPlaceholder(conversation) {
+  const agent = findConfigOption(["agent"], "_agent", conversation);
+  const selected = typeof agent?.currentValue === "string" && agent.currentValue !== ""
+    ? configOptionValues(agent).find((option) => option.value === agent.currentValue)
+    : undefined;
+  const hint = selected && Object.hasOwn(conversation.agentHints, selected.value)
+    ? conversation.agentHints[selected.value]
+    : undefined;
+  const placeholder = conversation.selections.length > 0
     ? "Ask Copilot about these selections..."
-    : "Message Copilot...";
+    : typeof hint === "string" ? hint : "Message Copilot...";
+  if (elements.input.placeholder !== placeholder) {
+    elements.input.placeholder = placeholder;
+  }
+  if (elements.input.getAttribute("aria-placeholder") !== placeholder) {
+    elements.input.setAttribute("aria-placeholder", placeholder);
+  }
 }
 
 function removeSelection(id) {
@@ -9172,7 +9217,9 @@ async function loadConversation(sessionId, requestedContext = undefined, force =
     contextUsage: conversation.contextUsage,
     usageRevision: conversation.usageRevision,
     sessionContext: conversation.sessionContext,
-    configOptions: conversation.configOptions
+    configOptions: conversation.configOptions,
+    agentHints: conversation.agentHints,
+    agentFileErrors: conversation.agentFileErrors
   };
   selectionMessageRestorationCounts.delete(sessionId);
   conversation.loaded = false;
@@ -9197,6 +9244,7 @@ async function loadConversation(sessionId, requestedContext = undefined, force =
   resetUsage(conversation);
   const usageRevision = conversation.usageRevision;
   conversation.configOptions = [];
+  conversation.agentFileErrors = [];
   setLoading(true, conversation);
   setStatus("Loading conversation...", conversation);
 
@@ -9356,6 +9404,8 @@ async function loadConversation(sessionId, requestedContext = undefined, force =
       conversation.usageRevision = previousLoadState.usageRevision;
       conversation.sessionContext = previousLoadState.sessionContext;
       conversation.configOptions = previousLoadState.configOptions;
+      conversation.agentHints = previousLoadState.agentHints;
+      conversation.agentFileErrors = previousLoadState.agentFileErrors;
       conversation.historyLoading = false;
       conversation.historyLoadPromise = null;
       renderUsage(conversation);

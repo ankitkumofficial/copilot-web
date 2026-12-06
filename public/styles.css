@@ -842,10 +842,6 @@ button:disabled {
   color: var(--accent-strong);
 }
 
-.speak-selection[data-state="starting"] {
-  opacity: 0.75;
-}
-
 .speak-selection[data-state="unavailable"] {
   opacity: 0.55;
 }
@@ -2689,6 +2685,20 @@ button:disabled {
 
 .composer-more-option[aria-pressed="true"] .composer-more-check {
   visibility: visible;
+}
+
+.composer-more-agent-error {
+  max-width: min(18rem, 75vw);
+}
+
+.composer-more-agent-error > button {
+  width: 100%;
+  pointer-events: none;
+}
+
+.composer-more-agent-error > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-more-item:disabled {

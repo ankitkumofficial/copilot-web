@@ -324,11 +324,22 @@ the selected context profile. If the saved reasoning effort is incompatible
 with the selected model, the app starts that model's ACP process with the
 model's advertised default from the Copilot SDK model list, so the CLI does not
 reject the saved effort. You can then select any effort the model advertises.
-The Agent row is in the ⋯ menu, directly above Terminal, and appears only when
-the conversation's folder has custom agents. It shows the current agent and
-expands to the agents the installed Copilot CLI advertises, with Copilot as the
-default. Picking a repository for a new conversation switches the list to that
-repository's agents.
+The Agent row is in the ⋯ menu, directly above Terminal, and appears when the
+conversation's folder has custom agents or an agent read error. It shows the
+current agent and expands to the agents the installed Copilot CLI advertises,
+with Copilot as the default. Picking a repository for a new conversation switches
+the list to that repository's agents. Refresh the browser after adding, removing, or renaming
+agent files in the conversation folder's `.github/agents/` directory. When the
+conversation is idle, Copilot Web refreshes the agent list without restarting
+the server or changing the saved conversation's history.
+Unreadable agent files appear as disabled entries with the error on hover. If
+the whole folder can't be listed, the picker shows a disabled folder entry
+instead. Neither prevents you from continuing the conversation. Refresh after
+restoring read access.
+A repository agent can set `argument-hint: "Enter a file path or say current diff."`
+in its YAML frontmatter to guide users in the empty composer. Copilot Web only
+shows the hint when it can match the selected agent to that profile. The hint is
+not sent as part of the prompt. Refresh the browser to pick up edits to the hint.
 Context is passed explicitly to the CLI as `--context default` or
 `--context long_context`. Each model/context profile
 uses a separate reusable ACP process, with the model also passed as `--model`
@@ -546,8 +557,6 @@ Reloading the page restores the screen of a running terminal.
 
 - This is a single-user local interface. It is not intended to be exposed to
   a network or used as a multi-user service.
-- The default folder's agent list is cached until the server restarts, so agent
-  files added there appear after a restart.
 - The interactive terminal does not persist across server restarts, has no
   command presets or search yet, and is not supported on Windows.
 - Reading aloud with Google Cloud sends the selected text to Google, and Voices

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import test, { describe, type TestContext } from "node:test";
 import { WebSocket as TerminalSocket } from "ws";
 
 import { isRecord, type JsonObject } from "./acp.js";
+import { readRepositoryAgentMetadata } from "./agent-hints.js";
 
 const fakeCopilot = `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -44,12 +45,25 @@ if (args.includes("-i")) {
   );
   process.exit(0);
 }
-// Like the real CLI, agents come from the session's folder: one name per line of its agent-folder file.
+// Like the real CLI, agents come from profiles in the session's folder.
+const unreadableAgentPath = (error) => ["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(error.code);
 const agentNames = (session) => {
-  const marker = path.join(session.cwd ?? process.cwd(), "agent-folder");
-  return fs.existsSync(marker)
-    ? fs.readFileSync(marker, "utf8").split("\\n").map((line) => line.trim()).filter(Boolean)
-    : [];
+  const directory = path.join(session.cwd ?? process.cwd(), ".github", "agents");
+  try {
+    return fs.readdirSync(directory).filter((name) => {
+      if (!name.endsWith(".agent.md")) return false;
+      try {
+        fs.accessSync(path.join(directory, name), fs.constants.R_OK);
+        return true;
+      } catch (error) {
+        if (unreadableAgentPath(error)) return false;
+        throw error;
+      }
+    }).map((name) => name.slice(0, -".agent.md".length)).sort();
+  } catch (error) {
+    if (unreadableAgentPath(error)) return [];
+    throw error;
+  }
 };
 const agentConfigOption = (session) => ({
   id: "agent", type: "select", category: "_agent", currentValue: session.agent ?? "",
@@ -694,6 +708,7 @@ input.on("line", (line) => {
         }
       } else if (request.params.configId === "agent") {
         session.agent = request.params.value;
+        update(session.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
       } else {
         session.reasoningEffort = request.params.value;
       }
@@ -733,7 +748,7 @@ input.on("line", (line) => {
           .filter((name) => name.startsWith("profile-session-") && name.endsWith(".json"))
           .map((name) => {
             const session = JSON.parse(fs.readFileSync(path.join(process.cwd(), name), "utf8"));
-            return { sessionId: session.sessionId, cwd: process.cwd(), title: "Profile conversation" };
+            return { sessionId: session.sessionId, cwd: session.cwd ?? process.cwd(), title: "Profile conversation" };
           })
           .filter((session) => !fs.existsSync(path.join(process.cwd(), "unlisted-" + session.sessionId))) });
         break;
@@ -1015,7 +1030,7 @@ async function startTestServer(t: TestContext, options: {
   await mkdir(home, { recursive: true });
   await mkdir(projects, { recursive: true });
   if (options.agentOptions) {
-    await writeFile(path.join(projects, "agent-folder"), "reviewer\n");
+    await writeTestAgent(projects, "reviewer");
   }
   await mkdir(copilotHome, { recursive: true });
   if (options.sessionActivity) {
@@ -1319,6 +1334,12 @@ async function createTestRepository(repo: string, files: Record<string, string>)
   testGit(repo, "add", ".");
   testGit(repo, "commit", "-qm", "initial");
   return realpath(repo);
+}
+
+async function writeTestAgent(directory: string, name: string, frontmatter = ""): Promise<void> {
+  const agents = path.join(directory, ".github", "agents");
+  await mkdir(agents, { recursive: true });
+  await writeFile(path.join(agents, `${name}.agent.md`), `---\nname: ${name}\n${frontmatter}---\n`);
 }
 
 test("changes endpoints list staged and unstaged files, serve section diffs, and stage or unstage files", {
@@ -3723,11 +3744,13 @@ const holdConversationDeletions = `
 
 // Browser tests in each block run concurrently; every test starts its own server, Chrome profile, and temp directories.
 describe("browser UI flows 1", { concurrency: 4 }, () => {
-test("sends the chosen agent with a new conversation from the composer picker", {
+test("shows the chosen agent's argument hint without sending it as part of the prompt", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
   const server = await startTestServer(t, { agentOptions: true });
+  const hint = "Review target: enter a file path or say current diff.";
+  await writeTestAgent(server.projectsDirectory, "reviewer", `argument-hint: "${hint}"\n`);
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
   await waitFor(`document.querySelector("#connection-label")?.textContent === "Connected"`);
   await evaluate(`document.querySelector("#new-chat").click()`);
@@ -3738,7 +3761,11 @@ test("sends the chosen agent with a new conversation from the composer picker", 
     await evaluate(`[...document.querySelectorAll("#agent-options button[data-value]")].map((option) => option.dataset.value)`),
     ["", "reviewer"]
   );
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").placeholder`), "Message Copilot...");
   await evaluate(`document.querySelector('#agent-options button[data-value="reviewer"]').click()`);
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").placeholder`), hint);
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").getAttribute("aria-placeholder")`), hint);
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").value`), "");
   await evaluate(`(() => {
     const input = document.querySelector("#prompt-input");
     input.value = "Review with the agent";
@@ -3747,11 +3774,14 @@ test("sends the chosen agent with a new conversation from the composer picker", 
   })()`);
   await waitFor(`document.querySelector("#messages").textContent.includes("Done.") &&
     !document.querySelector("#send-prompt").disabled`);
-  assert.ok((await server.requests()).some((request) => (
+  const requests = await server.requests();
+  assert.ok(requests.some((request) => (
     request.method === "session/set_config_option" &&
     request.configId === "agent" &&
     request.value === "reviewer"
   )));
+  assert.deepEqual(requests.filter(({ method }) => method === "session/prompt").map(({ text }) => text),
+    ["Review with the agent"]);
 });
 
 test("keeps the agent picker hidden when the folder has no agents", {
@@ -6859,18 +6889,49 @@ function agentOptionValues(body: unknown): unknown {
     : undefined;
 }
 
+test("reads YAML argument hints only for unambiguously matched advertised agents", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-web-agent-hints-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agents = path.join(directory, ".github", "agents");
+  await mkdir(path.join(agents, "docs"), { recursive: true });
+  await Promise.all([
+    writeFile(path.join(agents, "docs", "review.md"),
+      "\uFEFF---\r\nname: Documentation Review\r\ndescription: Check documentation\r\nargument-hint: >-\r\n  Enter a file path\r\n  and what to check.\r\n---\r\n"),
+    writeFile(path.join(agents, "first.agent.md"), "---\nname: Ambiguous\nargument-hint: First hint\n---\n"),
+    writeFile(path.join(agents, "second.agent.md"), "---\nname: Ambiguous\n---\n"),
+    writeTestAgent(directory, "shadowed", "description: Local profile\nargument-hint: Local-only guidance\n"),
+    writeTestAgent(directory, "non-string", "argument-hint: [path, focus]\n"),
+    writeTestAgent(directory, "unlisted", "argument-hint: Never sent to the browser\n")
+  ]);
+  const { agentHints } = await readRepositoryAgentMetadata(directory, [{
+    id: "agent",
+    options: [
+      { name: "Copilot", value: "" },
+      { name: "Repository agents", options: [
+        { name: "Documentation Review", value: "docs--review", description: "Check documentation" },
+        { name: "Ambiguous", value: "Ambiguous" },
+        { name: "shadowed", value: "shadowed", description: "User-level override" },
+        { name: "non-string", value: "non-string" }
+      ] }
+    ]
+  }]);
+  assert.deepEqual(agentHints, { "docs--review": "Enter a file path and what to check." });
+});
+
 test("lists the agents of the folder passed to the config route", {
   skip: gitAvailable ? false : "git is not on PATH"
 }, async (t) => {
   const server = await startTestServer(t, { agentOptions: true });
   const repo = await createTestRepository(path.join(server.projectsDirectory, "agent-folder-repo"), { "a.txt": "a\n" });
-  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  await writeTestAgent(repo, "repo-agent");
   const config = (query: string) => fetch(`${server.baseUrl}/api/config${query}`, { headers: server.headers });
   assert.deepEqual(agentOptionValues(await (await config("")).json()), ["", "reviewer"]);
   const repoResponse = await config(`?repository=${encodeURIComponent(repo)}`);
   assert.equal(repoResponse.status, 200);
   assert.deepEqual(agentOptionValues(await repoResponse.json()), ["", "repo-agent"]);
   assert.equal((await config(`?repository=${encodeURIComponent("/")}`)).status, 403);
+  await writeTestAgent(server.projectsDirectory, "writer");
+  assert.deepEqual(agentOptionValues(await (await config("")).json()), ["", "reviewer", "writer"]);
 });
 
 test("moving a conversation to another folder lists that folder's agents", {
@@ -6880,13 +6941,229 @@ test("moving a conversation to another folder lists that folder's agents", {
   const server = await startTestServer(t, { profileSessions: true, agentOptions: true });
   assert.equal((await server.post("messages", { text: "first" })).status, 200);
   const repo = await createTestRepository(path.join(server.projectsDirectory, "moved-agents"), { "a.txt": "a\n" });
-  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  await writeTestAgent(repo, "repo-agent", "argument-hint: Enter a file in this repository.\n");
   const moved = await server.post("working-directory", { repository: repo });
   assert.equal(moved.status, 200);
-  assert.deepEqual(agentOptionValues(await moved.json()), ["", "repo-agent"]);
+  const body: unknown = await moved.json();
+  assert.deepEqual(agentOptionValues(body), ["", "repo-agent"]);
+  assert.ok(isRecord(body));
+  assert.deepEqual(body.agentHints, { "repo-agent": "Enter a file in this repository." });
+});
+
+test("refreshes repository agents in a conversation that has not sent a message yet", async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, agentOptions: true });
+  await writeTestAgent(server.projectsDirectory, "writer");
+  const response = await server.post("load", { historyPaging: true });
+  assert.equal(response.status, 200);
+  const body: unknown = await response.json();
+  assert.deepEqual(agentOptionValues(body), ["", "reviewer", "writer"]);
+  assert.ok(isRecord(body) && isRecord(body.session) && typeof body.session.sessionId === "string");
+  assert.equal((await server.post("messages", { text: "First message" }, body.session.sessionId)).status, 200);
+});
+
+test("an unreadable agent directory does not block creating or reloading a conversation", async (t) => {
+  const server = await startTestServer(t, {
+    profileSessions: true, agentOptions: true, nativeMessages: true, nativeHistory: {}
+  });
+  assert.equal((await server.post("messages", { text: "Original request" })).status, 200);
+  const directory = path.join(server.projectsDirectory, ".github", "agents");
+  await rename(directory, `${directory}-original`);
+  // A loop makes the path unreadable even when the tests run with elevated permissions.
+  await symlink("agents", directory);
+
+  const defaults = await fetch(`${server.baseUrl}/api/config`, { headers: server.headers });
+  assert.equal(defaults.status, 200);
+  const config: unknown = await defaults.json();
+  assert.ok(isRecord(config) && Array.isArray(config.agentFileErrors));
+  assert.deepEqual(config.agentFileErrors.map((error) => isRecord(error) && error.file), [".github/agents/"]);
+  const reloaded = await server.post("load", { historyPaging: true });
+  assert.equal(reloaded.status, 200);
+  const body: unknown = await reloaded.json();
+  assert.ok(isRecord(body) && isRecord(body.session));
+  assert.equal(body.session.sessionId, server.sessionId);
+  assert.deepEqual(body.agentFileErrors, config.agentFileErrors);
+  assert.ok(!(await server.requests()).some((request) => (
+    request.method === "session/close" && request.sessionId === server.sessionId
+  )));
+  assert.ok(await server.createSession());
+  assert.equal((await server.post("messages", { text: "Continue the original conversation" })).status, 200);
 });
 
 describe("browser UI flows 5", { concurrency: 4 }, () => {
+test("shows an unreadable agent file as disabled and keeps the conversation usable", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    profileSessions: true, agentOptions: true, nativeMessages: true, nativeHistory: {}
+  });
+  await writeTestAgent(server.projectsDirectory, "blocked");
+  assert.equal((await server.post("messages", { text: "Original request" })).status, 200);
+
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const sessionRow = `document.querySelector('[data-session-id="${server.sessionId}"]')`;
+  const messages = `document.querySelector("#messages")`;
+  const blockedChoice = `document.querySelector('#agent-options button[data-value="blocked"]')`;
+  const errorRow = `document.querySelector("#agent-options .composer-more-agent-error")`;
+  await waitFor(`Boolean(${sessionRow})`);
+  await evaluate(`${sessionRow}.click()`);
+  await waitFor(`Boolean(${blockedChoice}) && ${messages}?.textContent.includes("Original request")`);
+
+  const file = path.join(server.projectsDirectory, ".github", "agents", "blocked.agent.md");
+  await rm(file);
+  await symlink(path.basename(file), file);
+  await reload();
+  await waitFor(`Boolean(${errorRow}) && ${messages}?.textContent.includes("Original request") &&
+    document.querySelector("#send-prompt")?.disabled === false`);
+  assert.equal(await evaluate(`Boolean(${blockedChoice})`), false);
+  assert.equal(await evaluate(`document.querySelector('#agent-options button[data-value="reviewer"]').disabled`), false);
+  assert.equal(await evaluate(`${errorRow}.querySelector("button").disabled`), true);
+  assert.equal(await evaluate(`${errorRow}.querySelector("button span").textContent`), "blocked.agent.md");
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#agent-toggle").click()`);
+  const tooltip = await evaluate(`(() => {
+    const bounds = ${errorRow}.getBoundingClientRect();
+    return document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)?.title;
+  })()`);
+  assert.match(String(tooltip), /Unable to read:.*symbolic link/i);
+
+  await evaluate(`
+    const input = document.querySelector("#prompt-input");
+    input.value = "Continue without the unreadable agent";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await waitFor(`${messages}?.textContent.includes("Continue without the unreadable agent") &&
+    document.querySelector("#cancel-prompt")?.disabled === true`);
+  assert.ok((await server.requests()).some((request) => (
+    request.method === "session/prompt" && request.sessionId === server.sessionId &&
+    request.text === "Continue without the unreadable agent"
+  )));
+});
+
+test("updates an active conversation's argument hint on agent switch and browser refresh", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    profileSessions: true, agentOptions: true, nativeMessages: true, nativeHistory: {}
+  });
+  await writeTestAgent(server.projectsDirectory, "reviewer", "argument-hint: Enter a file path.\n");
+  await writeTestAgent(server.projectsDirectory, "writer");
+  assert.equal((await server.post("messages", { text: "Original request" })).status, 200);
+
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const input = `document.querySelector("#prompt-input")`;
+  const messages = `document.querySelector("#messages")`;
+  const selectAgent = (name: string) => evaluate(`
+    document.querySelector("#composer-more-button").click();
+    document.querySelector("#agent-toggle").click();
+    document.querySelector('#agent-options button[data-value="${name}"]').click();
+  `);
+  await waitFor(`Boolean(document.querySelector('[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`${messages}?.textContent.includes("Original request") &&
+    document.querySelector("#agent-toggle")?.disabled === false`);
+  await selectAgent("reviewer");
+  await waitFor(`${input}?.placeholder === "Enter a file path."`);
+  await waitFor(`document.querySelector("#agent-toggle")?.disabled === false`);
+
+  await evaluate(`
+    ${input}.value = "Keep this draft";
+    ${input}.dispatchEvent(new Event("input", { bubbles: true }));
+  `);
+  await selectAgent("writer");
+  await waitFor(`document.querySelector("#agent-current")?.textContent === "writer" &&
+    document.querySelector("#agent-toggle")?.disabled === false`);
+  assert.equal(await evaluate(`${input}.placeholder`), "Message Copilot...");
+  assert.equal(await evaluate(`${input}.value`), "Keep this draft");
+  await selectAgent("reviewer");
+  await waitFor(`document.querySelector("#agent-toggle")?.disabled === false &&
+    ${input}?.placeholder === "Enter a file path."`);
+
+  const nativeLoads = async () => (await server.requests()).filter(({ method }) => method === "session/load").length;
+  const loads = await nativeLoads();
+  await writeTestAgent(server.projectsDirectory, "reviewer", "argument-hint: State the file and what to review.\n");
+  await reload();
+  await waitFor(`${messages}?.textContent.includes("Original request") &&
+    ${input}?.placeholder === "State the file and what to review."`);
+  assert.equal(await nativeLoads(), loads, "Changing a hint must not reopen the CLI session");
+
+  await evaluate(`
+    const body = document.querySelector(".message.user .message-body");
+    ${messages}.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    const range = document.createRange();
+    range.selectNodeContents(body);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  `);
+  await waitFor(`document.querySelector("#selection-actions")?.hidden === false`);
+  await evaluate(`document.querySelector("#ask-selection").click()`);
+  assert.equal(await evaluate(`${input}.placeholder`), "Ask Copilot about these selections...");
+  await evaluate(`document.querySelector(".selection-card-remove").click()`);
+  assert.equal(await evaluate(`${input}.placeholder`), "State the file and what to review.");
+});
+
+test("refreshing the browser picks up a new repository agent in the same conversation", {
+  skip: !existsSync(chromePath)
+    ? "Chrome is not installed; set CHROME_BIN to run browser tests"
+    : gitAvailable ? false : "git is not on PATH",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { existingSession: true, profileSessions: true, nativeMessages: true, nativeHistory: {} });
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "agent-refresh-app"), { "a.txt": "a\n" });
+  await writeTestAgent(repo, "reviewer");
+  const created = await fetch(`${server.baseUrl}/api/sessions`, {
+    method: "POST",
+    headers: server.headers,
+    body: JSON.stringify({ repository: repo, configOverrides: { model: "gpt-6-luna", agent: "reviewer" } })
+  });
+  assert.equal(created.status, 201);
+  const body: unknown = await created.json();
+  assert.ok(isRecord(body) && isRecord(body.session) && typeof body.session.sessionId === "string");
+  const id = body.session.sessionId;
+  assert.equal((await server.post("messages", { text: "Keep this original message" }, id)).status, 200);
+
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const row = `document.querySelector('[data-session-id="${id}"]')`;
+  const pickerValues = `Array.from(document.querySelectorAll("#agent-options button"), (option) => option.dataset.value).join(",")`;
+  const transcript = `document.querySelector("#messages")?.textContent.includes("Keep this original message")`;
+  await waitFor(`Boolean(${row})`);
+  await evaluate(`${row}.click()`);
+  await waitFor(`${transcript} && ${pickerValues} === ",reviewer"`);
+
+  await server.pausePromptCompletion(true);
+  const pending = server.post("messages", { text: "Keep working during refresh" }, id);
+  try {
+    await server.waitForPrompt("Keep working during refresh");
+    await writeTestAgent(repo, "writer");
+    await reload();
+    await waitFor(`${transcript} && document.querySelector("#cancel-prompt")?.disabled === false`);
+    assert.equal(await evaluate(pickerValues), ",reviewer");
+  } finally {
+    await server.pausePromptCompletion(false);
+    assert.equal((await pending).status, 200);
+  }
+  await waitFor(`document.querySelector("#cancel-prompt")?.disabled === true`);
+  await reload();
+  await waitFor(`${transcript} && ${pickerValues} === ",reviewer,writer"`);
+  assert.equal(await evaluate(`document.querySelector(".session-item.active")?.dataset.sessionId`), id);
+  assert.equal(await evaluate(`document.querySelectorAll(".message.user").length`), 2);
+  assert.equal(await evaluate(`document.querySelector("#agent-current").textContent`), "reviewer");
+
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#agent-toggle").click()`);
+  await evaluate(`document.querySelector('#agent-options button[data-value="writer"]').click()`);
+  await waitFor(`document.querySelector("#agent-current").textContent === "writer"`);
+  assert.ok((await server.requests()).some((request) => (
+    request.method === "session/set_config_option" && request.sessionId === id &&
+    request.configId === "agent" && request.value === "writer"
+  )));
+});
+
 test("a new conversation lists the agents of the repository picked in the Changes panel", {
   skip: !existsSync(chromePath)
     ? "Chrome is not installed; set CHROME_BIN to run browser tests"
@@ -6895,7 +7172,7 @@ test("a new conversation lists the agents of the repository picked in the Change
 }, async (t) => {
   const server = await startTestServer(t, { existingSession: true, nativeHistory: { events: [] }, agentOptions: true });
   const repo = await createTestRepository(path.join(server.projectsDirectory, "agent-app"), { "a.txt": "a\n" });
-  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  await writeTestAgent(repo, "repo-agent");
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
   const agentValues = `Array.from(document.querySelectorAll("#agent-options button[data-value]"), (option) => option.dataset.value).join(",")`;
   await waitFor(`Boolean(document.querySelector('[data-session-id="session-1"]'))`);
@@ -6931,7 +7208,7 @@ test("picking a repository keeps the composer usable while its agents load", {
 }, async (t) => {
   const server = await startTestServer(t, { existingSession: true, nativeHistory: { events: [] }, agentOptions: true });
   const repo = await createTestRepository(path.join(server.projectsDirectory, "loading-agents"), { "a.txt": "a\n" });
-  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  await writeTestAgent(repo, "repo-agent");
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, `
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async (resource, init) => {
@@ -8459,6 +8736,7 @@ const mockSpeechSynthesis = `
     spoken: [],
     utterances: [],
     cancelCalls: 0,
+    holdStart: false,
     listeners: [],
     voices: [
       { name: "Google US English", lang: "en-US", localService: false, default: false },
@@ -8487,7 +8765,9 @@ const mockSpeechSynthesis = `
       test.spoken.push({ text: utterance.text, voice: utterance.voice?.name, lang: utterance.lang });
       test.utterances.push(utterance);
       this.current = utterance;
-      utterance.onstart?.({ type: "start" });
+      if (!test.holdStart) {
+        utterance.onstart?.({ type: "start" });
+      }
     },
     cancel() {
       window.speechSynthesisTest.cancelCalls += 1;
@@ -8913,6 +9193,15 @@ test("reads selected text aloud in English or German with matching local voices"
     await evaluate(`document.querySelector("#selection-status").textContent`),
     "No local German voice is available. Install a German system voice and try again."
   );
+
+  await evaluate(`window.speechSynthesisTest.holdStart = true`);
+  await evaluate(`document.querySelector("#speak-selection-en").click()`);
+  assert.equal((await controls()).en.state, "starting");
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector("#speak-selection-en")).opacity`), "1");
+  await evaluate(`window.speechSynthesisTest.utterances.at(-1).onstart?.({ type: "start" })`);
+  assert.equal((await controls()).en.state, "speaking");
+  await evaluate(`window.speechSynthesisTest.utterances.at(-1).onend?.({ type: "end" })`);
+  assert.equal((await controls()).en.state, "idle");
 });
 
 test("shows selection actions after triple-clicking a whole message paragraph", {
