@@ -103,6 +103,7 @@ const processShutdownTimeoutMs = 2_000;
 const commandAdvertisementTimeoutMs = 5_000;
 const copilotSessionEventMethod = "github.com/copilot/sessionEvent";
 const copilotEndpointUrl = "https://api.githubcopilot.com/";
+const rememberedConfigIds = ["model", "reasoning_effort", "agent"];
 // Two failed checks in a row, so a Wi-Fi reconnect after sleep does not stop a prompt.
 const unreachableChecksBeforeStop = 2;
 const unreachableMessage = "Copilot can't reach GitHub Copilot, so this prompt was stopped. Check your internet connection, then send your message again.";
@@ -1153,23 +1154,31 @@ export class AcpConnectionManager {
     return connection.listSessions();
   }
 
-  public async discoverConfig(context: ContextTier, model?: string): Promise<SessionSetup> {
+  public async discoverConfig(
+    context: ContextTier,
+    model?: string,
+    cwd = this.cwd
+  ): Promise<SessionSetup> {
+    // The CLI reads agent files per session folder, so only the default folder's options are cached.
+    const cacheable = cwd === this.cwd;
     const key = this.connectionKey(context, model);
-    const cached = this.profileDefaults.get(key);
+    const cached = cacheable ? this.profileDefaults.get(key) : undefined;
     if (cached) {
       return cached;
     }
 
     const connection = await this.getConnection(context, model);
     const canCloseSession = connection.getCapabilities().sessionCapabilities.close;
-    const setup = await connection.newSession(this.cwd);
+    const setup = await connection.newSession(cwd);
     try {
       const configuredSetup = await this.applySessionConfig(
         connection,
         setup,
         model === undefined ? undefined : { model }
       );
-      this.profileDefaults.set(key, configuredSetup);
+      if (cacheable) {
+        this.profileDefaults.set(key, configuredSetup);
+      }
       return configuredSetup;
     } finally {
       if (!this.stopping && canCloseSession) {
@@ -1653,7 +1662,7 @@ export class AcpConnectionManager {
     this.sessionContextPreferences.set(sessionId, context);
     const preferences = this.sessionConfigPreferences.get(sessionId) ??
       new Map<string, string | boolean>();
-    for (const configId of ["model", "reasoning_effort"]) {
+    for (const configId of rememberedConfigIds) {
       const option = configOptions.find((candidate) => candidate.id === configId);
       if (
         option &&
@@ -1710,7 +1719,7 @@ export class AcpConnectionManager {
         continue;
       }
       const preferences = new Map<string, string | boolean>();
-      for (const configId of ["model", "reasoning_effort"]) {
+      for (const configId of rememberedConfigIds) {
         const value = entry[configId];
         if (typeof value === "string" || typeof value === "boolean") {
           preferences.set(configId, value);

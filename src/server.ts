@@ -2903,7 +2903,12 @@ async function main(): Promise<void> {
         throw new HttpError(400, "Model must be a non-empty string");
       }
       const model = requestedModel?.trim() ?? newSessionDefaults.model;
-      const setup = await acp.discoverConfig(context, model);
+      const requestedRepository = requestUrl.searchParams.get("repository");
+      const setup = await acp.discoverConfig(
+        context,
+        model,
+        requestedRepository === null ? undefined : await resolveAllowedRepository(requestedRepository)
+      );
       jsonResponse(response, 200, {
         brandName: branding.brandName,
         brandInitial: branding.brandInitial,
@@ -3003,7 +3008,7 @@ async function main(): Promise<void> {
             throw new HttpError(400, "Configuration overrides must be an object");
           }
           for (const [configId, value] of Object.entries(body.configOverrides)) {
-            if (configId !== "model" && configId !== "reasoning_effort") {
+            if (configId !== "model" && configId !== "reasoning_effort" && configId !== "agent") {
               throw new HttpError(400, `Unsupported new conversation setting: ${configId}`);
             }
             if (typeof value !== "string" && typeof value !== "boolean") {
@@ -3845,7 +3850,7 @@ async function main(): Promise<void> {
 
       const option = acp.getConfigOptions(sessionId)
         .find((candidate) => candidate.id === configId);
-      if (!option || !isModelConfigOption(option)) {
+      if (!option || (!isModelConfigOption(option) && option.id !== "agent")) {
         throw new HttpError(400, "That configuration option cannot be changed here");
       }
 
@@ -3893,7 +3898,10 @@ async function main(): Promise<void> {
         sessionId,
         repositoryRecordFrom({ ...repositoryRecords.get(sessionId), choice: directory })
       );
-      jsonResponse(response, 200, { session: withSessionActivity(session) });
+      jsonResponse(response, 200, {
+        session: withSessionActivity(session),
+        configOptions: acp.getConfigOptions(sessionId)
+      });
       return true;
     }
 

@@ -274,6 +274,19 @@
                     </svg>
                     <span>Attach files</span>
                   </button>
+                  <button id="agent-toggle" class="composer-more-item composer-more-agent" type="button" aria-expanded="false" aria-controls="agent-options" data-keep-menu-open hidden>
+                    <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M4.5 21a7.5 7.5 0 0 1 15 0"></path></svg>
+                    <span>Agent</span>
+                    <span id="agent-current" class="composer-more-value"></span>
+                    <svg class="composer-more-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                  </button>
+                  <div id="agent-options" class="composer-more-options" hidden></div>
+                  <template id="agent-option-template">
+                    <button class="composer-more-item composer-more-option" type="button">
+                      <svg class="composer-more-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"></path></svg>
+                      <span></span>
+                    </button>
+                  </template>
                   <template id="terminal-action-template">
                     <button id="terminal-action" class="composer-more-item" type="button" aria-label="Terminal" title="Open a terminal in the selected repository">
                       <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">

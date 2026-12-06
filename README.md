@@ -105,8 +105,8 @@ remote service.
 - Next to **Ask Copilot**, choose the **EN** or **DE** speaker to read the
   selected text aloud in English or German. Click the same speaker again to
   stop; choosing the other one switches language. With
-  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` set, playback uses Gemini 3.8 Flash TTS
-  on Google Cloud (Vertex AI) and the speaker shows a cloud badge, because the
+  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` set, playback uses Gemini 3.8 Flash-Lite
+  TTS on Google Cloud (Vertex AI) and the speaker shows a cloud badge, because the
   selected text is sent to Google. Turn off **Cloud TTS** in **Voices** to use
   local voices instead. Without the variable, playback uses the browser's
   built-in speech synthesis with a local system voice for that language
@@ -208,6 +208,9 @@ remote service.
 - Cancel an in-progress prompt.
 - Switch the active model when Copilot exposes model choices.
 - Select the available reasoning effort levels.
+- Choose a custom agent from the ⋯ menu when the conversation's folder has agent
+  files in `.github/agents/` or `~/.copilot/agents/`. A new conversation lists the
+  agents of the repository picked in the Repository panel.
 - Choose between the default and long tiers.
 - Attach files of any type to prompts by pasting, dragging and dropping, or
   using the attachment picker.
@@ -320,13 +323,18 @@ the selected context profile. If the saved reasoning effort is incompatible
 with the selected model, the app starts that model's ACP process with the
 model's advertised default from the Copilot SDK model list, so the CLI does not
 reject the saved effort. You can then select any effort the model advertises.
+The Agent row is in the ⋯ menu, directly above Terminal, and appears only when
+the conversation's folder has custom agents. It shows the current agent and
+expands to the agents the installed Copilot CLI advertises, with Copilot as the
+default. Picking a repository for a new conversation switches the list to that
+repository's agents.
 Context is passed explicitly to the CLI as `--context default` or
 `--context long_context`. Each model/context profile
 uses a separate reusable ACP process, with the model also passed as `--model`
 and, when needed, `--reasoning-effort`.
 Changing model or context reloads the conversation through the selected profile,
 preserving its history and compatible reasoning preference. Each conversation's
-last-used context, model, and reasoning are stored in
+last-used context, model, reasoning, and agent are stored in
 `~/.copilot-web/session-preferences.json`, so reopening it, including after a
 server restart, restores that profile instead of the current selector or
 Copilot defaults. Profile changes and
@@ -453,7 +461,7 @@ Custom conversation titles are stored in
 `~/.copilot-web/session-archive.json`. Cumulative conversation AI-credit usage is
 stored in `~/.copilot-web/session-usage.json`, and last-activity timestamps used
 for sidebar ordering are stored in `~/.copilot-web/session-activity.json`.
-Per-conversation context, model, and reasoning preferences are stored in
+Per-conversation context, model, reasoning, and agent preferences are stored in
 `~/.copilot-web/session-preferences.json`. The repository picked for a
 conversation and any pending repository suggestion are stored in
 `~/.copilot-web/repository-records.json`, so they follow the conversation across
@@ -537,6 +545,8 @@ Reloading the page restores the screen of a running terminal.
 
 - This is a single-user local interface. It is not intended to be exposed to
   a network or used as a multi-user service.
+- The default folder's agent list is cached until the server restarts, so agent
+  files added there appear after a restart.
 - The interactive terminal does not persist across server restarts, has no
   command presets or search yet, and is not supported on Windows.
 - Reading aloud with Google Cloud sends the selected text to Google, and Voices
@@ -656,16 +666,16 @@ retrieve quota, the composer shows a warning in place of the numbers.
 | `COPILOT_WEB_TERMINAL_MAX` | `8` | Maximum number of interactive terminals open at once (1–32) |
 
 To read aloud with Google Cloud, enable the Vertex AI API
-(`aiplatform.googleapis.com`) on a Google Cloud project and link that project to a
-paid billing account. Google answers requests from an unlinked or ineligible project
-with a 403 that asks for an eligible paid billing account. Then create a service
+(`aiplatform.googleapis.com`) on a Google Cloud project and link that project to an
+eligible paid billing account. Google returns a 403 for unlinked projects and
+ineligible accounts, including Free Trial accounts. Create a service
 account with only the Vertex AI User role (`roles/aiplatform.user`) and download its
 JSON key. Store the key outside the repository with `chmod 600`, and set
 `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` to its path. For the `cpw` LaunchAgent, set the
 variable in `~/.zshenv`. Each reading sends at most 20,000 bytes of selected text to
-Gemini 3.8 Flash TTS, which Google Cloud bills per generated audio, and Google's
-terms apply to that data. The server warns at startup if the key file is readable by
-other users.
+Gemini 3.8 Flash-Lite TTS. Google Cloud bills for input text and generated audio,
+and Google's terms apply to that data. The server warns at startup if the key file
+is readable by other users.
 
 Session deletion is confirmation-protected in the browser. ACP deletion is
 preferred when advertised; otherwise the backend uses Copilot CLI's native

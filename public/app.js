@@ -817,6 +817,10 @@ const elements = {
   appShell: document.querySelector(".app-shell"),
   sidebarResizer: document.querySelector("#sidebar-resizer"),
   modelSelect: document.querySelector("#model-select"),
+  agentToggle: document.querySelector("#agent-toggle"),
+  agentCurrent: document.querySelector("#agent-current"),
+  agentOptions: document.querySelector("#agent-options"),
+  agentOptionTemplate: document.querySelector("#agent-option-template"),
   contextSelect: document.querySelector("#context-select"),
   reasoningSelect: document.querySelector("#reasoning-select"),
   usageSummary: document.querySelector("#usage-summary"),
@@ -1366,6 +1370,10 @@ async function changeWorkingDirectory(sessionId, directory, { announce = true } 
   upsertSession(result.session);
   savePendingWorkingDirectoryNote(sessionId, result.session.cwd);
   const conversation = activeConversation();
+  if (conversation?.sessionId === sessionId && Array.isArray(result.configOptions)) {
+    conversation.configOptions = result.configOptions;
+    renderConfigurationControls();
+  }
   if (announce && conversation?.sessionId === sessionId) {
     addMessage(
       "system",
@@ -1467,7 +1475,7 @@ function applyNewSessionConfigOverrides(configOptions, overrides) {
 }
 
 function selectedNewSessionConfigOverrides(conversation) {
-  return Object.fromEntries(
+  const overrides = Object.fromEntries(
     [
       ["model", elements.modelSelect],
       ["reasoning_effort", elements.reasoningSelect]
@@ -1482,6 +1490,16 @@ function selectedNewSessionConfigOverrides(conversation) {
         : [];
     })
   );
+  // Only a named agent is sent, so the default agent needs no override.
+  const agent = conversation.configOptions.find((candidate) => candidate.id === "agent");
+  if (
+    typeof agent?.currentValue === "string" &&
+    agent.currentValue.length > 0 &&
+    configOptionValues(agent).some((candidate) => candidate.value === agent.currentValue)
+  ) {
+    overrides.agent = agent.currentValue;
+  }
+  return overrides;
 }
 
 function beginServerPromptStateRequest() {
@@ -1536,6 +1554,31 @@ function canReloadMcp(conversation) {
     ));
 }
 
+function renderAgentMenu(option, conversation) {
+  const values = configOptionValues(option);
+  elements.agentToggle.hidden = values.length === 0;
+  if (values.length === 0) {
+    elements.agentOptions.replaceChildren();
+    setAgentOptionsExpanded(false);
+    return;
+  }
+  const selected = String(option.currentValue);
+  const locked = !conversation || conversation.busy || conversation.loading || conversation.configurationBusy;
+  elements.agentCurrent.textContent = values.find((value) => value.value === selected)?.name ?? selected;
+  elements.agentToggle.disabled = locked;
+  elements.agentOptions.replaceChildren(...values.map((value) => {
+    const button = elements.agentOptionTemplate.content.firstElementChild.cloneNode(true);
+    button.dataset.value = value.value;
+    button.setAttribute("aria-pressed", String(value.value === selected));
+    button.disabled = locked;
+    button.querySelector("span").textContent = value.name;
+    if (typeof value.description === "string") {
+      button.title = value.description;
+    }
+    return button;
+  }));
+}
+
 function renderConfigurationControls() {
   const conversation = activeConversation() ?? state.composer;
   const configuration = conversation;
@@ -1543,6 +1586,7 @@ function renderConfigurationControls() {
   const reasoning = findConfigOption(["reasoning_effort"], "thought_level", configuration);
   renderConfigSelect(elements.modelSelect, model, "Unavailable", conversation);
   renderConfigSelect(elements.reasoningSelect, reasoning, "Unavailable", conversation);
+  renderAgentMenu(findConfigOption(["agent"], "_agent", configuration), conversation);
   elements.contextSelect.value = conversation?.messages.length === 0
     ? state.selectedContext
     : conversation?.sessionContext ?? state.selectedContext;
@@ -1560,20 +1604,42 @@ function applySessionSetup(result, context, conversation = activeConversation() 
   renderConfigurationControls();
 }
 
-async function loadContextDefaults(context, resetToCopilotDefaults = false) {
+// A new conversation lists the agents of the repository its first message will use.
+function refreshComposerAgents() {
+  if (!state.composer || state.activeSessionId) {
+    return;
+  }
+  const repository = changesPanel?.repositoryForPrompt(null) ?? null;
+  if (repository !== (state.composer.configRepository ?? null)) {
+    void loadContextDefaults(state.selectedContext, false, { repositoryChanged: true });
+  }
+}
+
+async function loadContextDefaults(context, resetToCopilotDefaults = false, { repositoryChanged = false } = {}) {
   const requestId = ++defaultsRequestId;
   const composer = state.composer;
   const previousConfigOptions = composer.configOptions;
-  const loadingComposerDefaults = !state.activeSessionId;
+  // A repository change leaves the composer usable unless another settings load is already blocking it.
+  const loadingComposerDefaults = !state.activeSessionId && (!repositoryChanged || composer.configurationBusy);
+  // Agents belong to a folder, so the previous folder's agents stay hidden until the new folder's list loads.
+  const retainedConfigOptions = repositoryChanged
+    ? previousConfigOptions.filter((option) => option.id !== "agent")
+    : [];
   const selectedModel = composer.configOverrides.model ?? state.newSessionDefaults?.model;
-  const query = resetToCopilotDefaults
-    ? ""
-    : `?context=${encodeURIComponent(context)}${
-        typeof selectedModel === "string" && selectedModel.length > 0
-          ? `&model=${encodeURIComponent(selectedModel)}`
-          : ""
-      }`;
-  composer.configOptions = [];
+  const repository = changesPanel?.repositoryForPrompt(null) ?? null;
+  const params = new URLSearchParams();
+  if (!resetToCopilotDefaults) {
+    params.set("context", context);
+    if (typeof selectedModel === "string" && selectedModel.length > 0) {
+      params.set("model", selectedModel);
+    }
+  }
+  if (repository) {
+    params.set("repository", repository);
+  }
+  const query = params.toString() ? `?${params}` : "";
+  composer.configOptions = loadingComposerDefaults ? [] : retainedConfigOptions;
+  composer.configRepository = repository;
   if (loadingComposerDefaults) {
     composer.configurationBusy = true;
     elements.send.disabled = composer.loading ||
@@ -1601,7 +1667,7 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false) {
       saveContextPreference(effectiveContext);
     }
     const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
-    for (const configId of ["model", "reasoning_effort"]) {
+    for (const configId of ["model", "reasoning_effort", "agent"]) {
       const value = composer.configOverrides[configId];
       const option = configOptions.find((candidate) => candidate.id === configId);
       if (
@@ -1622,7 +1688,7 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false) {
     return true;
   } catch (error) {
     if (requestId === defaultsRequestId && !state.activeSessionId) {
-      composer.configOptions = previousConfigOptions;
+      composer.configOptions = repositoryChanged ? retainedConfigOptions : previousConfigOptions;
       renderConfigurationControls();
       showError(error);
     }
@@ -9380,7 +9446,8 @@ async function changeConfigOption(configId, value) {
     conversation.loading ||
     conversation.configurationBusy ||
     typeof value !== "string" ||
-    value.length === 0
+    // The default agent is the empty value.
+    (value.length === 0 && configId !== "agent")
   ) {
     return;
   }
@@ -10399,6 +10466,15 @@ elements.contextSelect.addEventListener("change", () => {
 elements.reasoningSelect.addEventListener("change", () => {
   void changeConfigOption("reasoning_effort", elements.reasoningSelect.value);
 });
+elements.agentToggle.addEventListener("click", () => {
+  setAgentOptionsExpanded(elements.agentToggle.getAttribute("aria-expanded") !== "true");
+});
+elements.agentOptions.addEventListener("click", (event) => {
+  const option = event.target.closest("button[data-value]");
+  if (option) {
+    void changeConfigOption("agent", option.dataset.value);
+  }
+});
 elements.search.addEventListener("input", renderSessionList);
 elements.imagePreviewDialog.addEventListener("click", (event) => {
   if (event.target === elements.imagePreviewDialog) {
@@ -10424,11 +10500,19 @@ elements.imagePreviewDialog.querySelector("form").addEventListener("submit", (ev
 function setMoreActionsOpen(open, { focusTrigger = false } = {}) {
   elements.moreActionsMenu.hidden = !open;
   elements.moreActions.setAttribute("aria-expanded", String(open));
+  if (!open) {
+    setAgentOptionsExpanded(false);
+  }
   if (open) {
     elements.moreActionsMenu.querySelector("button:not(:disabled):not([hidden])")?.focus();
   } else if (focusTrigger) {
     elements.moreActions.focus();
   }
+}
+
+function setAgentOptionsExpanded(expanded) {
+  elements.agentToggle.setAttribute("aria-expanded", String(expanded));
+  elements.agentOptions.hidden = !expanded;
 }
 
 // The more-actions button signals a repository decision that is waiting in the Repository panel.
@@ -10448,7 +10532,9 @@ elements.moreActionsMenu.addEventListener("click", (event) => {
   }
 });
 elements.moreActionsMenu.addEventListener("keydown", (event) => {
-  const items = Array.from(elements.moreActionsMenu.querySelectorAll("button:not(:disabled):not([hidden])"));
+  // Options inside a collapsed agent list are not focusable.
+  const items = Array.from(elements.moreActionsMenu.querySelectorAll("button:not(:disabled):not([hidden])"))
+    .filter((item) => !item.closest("[hidden]"));
   const index = items.indexOf(document.activeElement);
   const target = {
     ArrowDown: items[(index + 1) % items.length],
@@ -10709,6 +10795,7 @@ changesPanel = initChangesPanel({
   addSelection: addComposerSelection,
   changeWorkingDirectory,
   onDecisionChange: setMoreActionsDecisionAttention,
+  onRepositoryChange: refreshComposerAgents,
   attachFiles: async (files) => {
     const conversation = currentComposerConversation();
     const before = conversation.attachments.length;

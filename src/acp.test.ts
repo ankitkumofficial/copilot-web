@@ -150,7 +150,11 @@ function configOptions(session) {
       currentValue: session.reasoningEffort,
       options: (session.model === "gpt-5.3-codex" ? ["low", "high"] : ["low", "max"])
         .map((value) => ({ value, name: value }))
-    }
+    },
+    ...(fs.existsSync(path.join(process.cwd(), "agent-profiles")) ? [{
+      id: "agent", type: "select", category: "_agent", currentValue: session.agent ?? "",
+      options: [{ value: "", name: "Copilot" }, { value: "reviewer", name: "Reviewer" }]
+    }] : [])
   ];
 }
 function completePrompt(request, session) {
@@ -246,6 +250,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (request.params.configId === "model") {
         session.model = request.params.value;
         session.context = "default";
+      } else if (request.params.configId === "agent") {
+        session.agent = request.params.value;
       } else {
         session.reasoningEffort = request.params.value;
       }
@@ -762,6 +768,45 @@ test("restores context, model, and reasoning preferences after a manager restart
   try {
     assert.deepEqual(await readPreferences(), {});
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("restores the agent preference after a manager restart", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-web-agent-preference-test-"));
+  const command = path.join(directory, "copilot-fake");
+  const preferencesPath = path.join(directory, "metadata", "session-preferences.json");
+  await writeFile(command, tieredCopilot);
+  await chmod(command, 0o700);
+  await writeFile(path.join(directory, "agent-profiles"), "");
+  const readPreferences = async () => JSON.parse(await readFile(preferencesPath, "utf8")) as Record<string, Record<string, unknown>>;
+  const first = new AcpConnectionManager({
+    command, cwd: directory, clientVersion: "test", preferencesPath
+  });
+  let sessionId: string;
+  try {
+    await first.start();
+    sessionId = (await first.newSession(directory, "default", { agent: "reviewer" })).sessionId;
+    await first.prompt({ sessionId, cwd: directory }, [{ type: "text", text: "first message" }]);
+  } finally {
+    await first.stop();
+  }
+  assert.equal((await readPreferences())[sessionId]?.agent, "reviewer");
+
+  // Simulates a resumed session that no longer reports its agent, so the saved preference must restore it.
+  const sessionFile = path.join(directory, `${sessionId}.json`);
+  const persisted = JSON.parse(await readFile(sessionFile, "utf8")) as Record<string, unknown>;
+  await writeFile(sessionFile, JSON.stringify({ ...persisted, agent: undefined }));
+
+  const second = new AcpConnectionManager({
+    command, cwd: directory, clientVersion: "test", preferencesPath
+  });
+  try {
+    await second.start();
+    const loaded = await second.loadSession({ sessionId, cwd: directory }, "default");
+    assert.equal(loaded.configOptions.find((option) => option.id === "agent")?.currentValue, "reviewer");
+  } finally {
+    await second.stop();
     await rm(directory, { recursive: true, force: true });
   }
 });

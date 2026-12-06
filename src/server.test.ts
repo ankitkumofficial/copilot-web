@@ -44,7 +44,18 @@ if (args.includes("-i")) {
   );
   process.exit(0);
 }
-const configOptions = (session) => profiles ? [
+// Like the real CLI, agents come from the session's folder: one name per line of its agent-folder file.
+const agentNames = (session) => {
+  const marker = path.join(session.cwd ?? process.cwd(), "agent-folder");
+  return fs.existsSync(marker)
+    ? fs.readFileSync(marker, "utf8").split("\\n").map((line) => line.trim()).filter(Boolean)
+    : [];
+};
+const agentConfigOption = (session) => ({
+  id: "agent", type: "select", category: "_agent", currentValue: session.agent ?? "",
+  options: [{ value: "", name: "Copilot" }, ...agentNames(session).map((name) => ({ value: name, name }))]
+});
+const configOptions = (session) => [...(profiles ? [
   {
     id: "model", type: "select", category: "model", currentValue: session.model,
     options: [
@@ -59,7 +70,7 @@ const configOptions = (session) => profiles ? [
     currentValue: session.reasoningEffort,
     options: reasoningEfforts(session.model).map((value) => ({ value, name: value }))
   }
-] : [];
+] : []), ...(agentNames(session).length > 0 ? [agentConfigOption(session)] : [])];
 function createNativeEvent(type, messageId, data, offset = 0) {
   return {
     id: require("node:crypto").randomUUID(),
@@ -249,7 +260,8 @@ input.on("line", (line) => {
     ...(profiles || nativeMessages ? { sessionId: request.params?.sessionId } : {}),
     ...(request.method === "session/new" || request.method === "session/load" ? { cwd: request.params?.cwd } : {}),
     ...(profiles ? { model: startupModel, context } : {}),
-    ...(request.params?.prompt?.length > 1 ? { prompt: request.params.prompt } : {})
+    ...(request.params?.prompt?.length > 1 ? { prompt: request.params.prompt } : {}),
+    ...(request.method === "session/set_config_option" ? { configId: request.params?.configId, value: request.params?.value } : {})
   }) + "\\n");
   const respond = (result) => process.stdout.write(
     JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n"
@@ -303,7 +315,7 @@ input.on("line", (line) => {
       const sessionId = profiles ? require("node:crypto").randomUUID()
         : nativeMessages ? "session-" + (++nativeSessionCounter) : "session-1";
       const session = {
-        sessionId, model: startupModel ?? "gpt-6-luna", context,
+        sessionId, model: startupModel ?? "gpt-6-luna", context, cwd: request.params.cwd,
         reasoningEffort: startupEffort ?? "max", messages: []
       };
       sessions.set(sessionId, session);
@@ -327,6 +339,7 @@ input.on("line", (line) => {
         const session = JSON.parse(fs.readFileSync(sessionFile(request.params.sessionId), "utf8"));
         session.model = startupModel ?? session.model;
         session.context = context;
+        session.cwd = request.params.cwd;
         session.reasoningEffort = startupEffort ?? session.reasoningEffort;
         sessions.set(session.sessionId, session);
         for (const text of session.messages) {
@@ -679,6 +692,8 @@ input.on("line", (line) => {
         if (!reasoningEfforts(session.model).includes(session.reasoningEffort)) {
           session.reasoningEffort = session.model === neonModel ? "medium" : "max";
         }
+      } else if (request.params.configId === "agent") {
+        session.agent = request.params.value;
       } else {
         session.reasoningEffort = request.params.value;
       }
@@ -958,6 +973,7 @@ async function startTestServer(t: TestContext, options: {
   loadResumeNotifications?: boolean;
   failRecoveryLoads?: boolean;
   profileSessions?: boolean;
+  agentOptions?: boolean;
   // Starts a restarted server on an earlier server's directory, keeping its home and projects.
   reuseDirectory?: string;
   promptDelayMs?: number;
@@ -998,6 +1014,9 @@ async function startTestServer(t: TestContext, options: {
   const port = await unusedPort();
   await mkdir(home, { recursive: true });
   await mkdir(projects, { recursive: true });
+  if (options.agentOptions) {
+    await writeFile(path.join(projects, "agent-folder"), "reviewer\n");
+  }
   await mkdir(copilotHome, { recursive: true });
   if (options.sessionActivity) {
     await mkdir(path.join(home, ".copilot-web"));
@@ -2118,6 +2137,24 @@ test("serializes concurrent API model switches and rejects prompts until configu
   assert.ok(isRecord(saved));
   assert.deepEqual(saved.messages, ["first", "after concurrent changes", "after returning to opus"]);
   assert.equal(saved.context, "long_context");
+});
+
+test("routes agent selections through the configuration and new conversation APIs", async (t) => {
+  const server = await startTestServer(t, { agentOptions: true });
+  const response = await server.post("config", { configId: "agent", value: "reviewer" });
+  assert.equal(response.status, 200);
+  const body: unknown = await response.json();
+  assert.ok(isRecord(body) && Array.isArray(body.configOptions));
+  const agent = body.configOptions.find((option) => isRecord(option) && option.id === "agent");
+  assert.equal(isRecord(agent) ? agent.currentValue : undefined, "reviewer");
+  assert.equal((await server.post("config", { configId: "unsupported", value: "x" })).status, 400);
+
+  const created = await fetch(`${server.baseUrl}/api/sessions`, {
+    method: "POST",
+    headers: server.headers,
+    body: JSON.stringify({ context: "default", configOverrides: { agent: "reviewer" } })
+  });
+  assert.equal(created.status, 201);
 });
 
 test("rejects reconnect requests that would replay an ordinary prompt", async (t) => {
@@ -3686,6 +3723,56 @@ const holdConversationDeletions = `
 
 // Browser tests in each block run concurrently; every test starts its own server, Chrome profile, and temp directories.
 describe("browser UI flows 1", { concurrency: 4 }, () => {
+test("sends the chosen agent with a new conversation from the composer picker", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { agentOptions: true });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`document.querySelector("#connection-label")?.textContent === "Connected"`);
+  await evaluate(`document.querySelector("#new-chat").click()`);
+  await waitFor(`!document.querySelector("#agent-toggle").hidden && !document.querySelector("#send-prompt").disabled`);
+  await evaluate(`document.querySelector("#composer-more-button").click()`);
+  await evaluate(`document.querySelector("#agent-toggle").click()`);
+  assert.deepEqual(
+    await evaluate(`[...document.querySelectorAll("#agent-options button[data-value]")].map((option) => option.dataset.value)`),
+    ["", "reviewer"]
+  );
+  await evaluate(`document.querySelector('#agent-options button[data-value="reviewer"]').click()`);
+  await evaluate(`(() => {
+    const input = document.querySelector("#prompt-input");
+    input.value = "Review with the agent";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  })()`);
+  await waitFor(`document.querySelector("#messages").textContent.includes("Done.") &&
+    !document.querySelector("#send-prompt").disabled`);
+  assert.ok((await server.requests()).some((request) => (
+    request.method === "session/set_config_option" &&
+    request.configId === "agent" &&
+    request.value === "reviewer"
+  )));
+});
+
+test("keeps the agent picker hidden when the folder has no agents", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t);
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, `
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (resource, init) => {
+      const response = await nativeFetch(resource, init);
+      if (String(resource).startsWith("/api/config")) {
+        window.configLoads = (window.configLoads ?? 0) + 1;
+      }
+      return response;
+    };
+  `);
+  await waitFor(`window.configLoads >= 1 && !document.querySelector("#send-prompt").disabled`);
+  assert.equal(await evaluate(`document.querySelector("#agent-toggle").hidden`), true);
+});
+
 test("deletes conversations in the background while navigating and sending new prompts", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 30_000
@@ -5571,7 +5658,7 @@ test("changes view lists staged and unstaged files, stages and unstages them, re
   assert.deepEqual(await evaluate(`[
     document.querySelector("#composer-more-menu").hidden,
     document.querySelector("#composer-more-button").getAttribute("aria-expanded"),
-    Array.from(document.querySelectorAll("#composer-more-menu > button")).map((button) => button.id)
+    Array.from(document.querySelectorAll("#composer-more-menu > button:not([hidden])")).map((button) => button.id)
   ]`), [false, "true", ["eye-care-toggle", "keep-awake", "voices-open", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]]);
 
   await evaluate(`document.querySelector("#changes-toggle").click()`);
@@ -6301,6 +6388,12 @@ async function sentPromptTexts(server: { requests(): Promise<JsonObject[]> }, co
   }
 }
 
+async function listedSessions(server: { baseUrl: string; headers: Record<string, string> }): Promise<JsonObject[]> {
+  const list: unknown = await (await fetch(`${server.baseUrl}/api/sessions`, { headers: server.headers })).json();
+  assert.ok(isRecord(list) && Array.isArray(list.sessions));
+  return list.sessions.filter(isRecord);
+}
+
 describe("browser UI flows 4", { concurrency: 4 }, () => {
 test("picking a repository after messages switches the working directory and tells Copilot in the next message", {
   skip: !existsSync(chromePath)
@@ -6640,7 +6733,7 @@ test("a pending repository suggestion waits in its conversation when the user sw
   await waitFor(`document.querySelector("#changes-suggestion-use").disabled === false`);
 
   await evaluate(`document.querySelector("#new-chat").click()`);
-  await waitFor(`!document.querySelector("#prompt-input").disabled`);
+  await waitFor(`!document.querySelector("#prompt-input").disabled && !document.querySelector("#send-prompt").disabled`);
   await evaluate(`document.querySelector("#prompt-input").value = "another conversation";
     document.querySelector("#composer").requestSubmit();`);
   await sentPromptTexts(server, 1);
@@ -6758,7 +6851,120 @@ test("the working-directory route reloads a conversation in a repository and ref
   await server.waitForPrompt("after move");
 });
 
+function agentOptionValues(body: unknown): unknown {
+  const options = isRecord(body) && Array.isArray(body.configOptions) ? body.configOptions : [];
+  const agent = options.find((option) => isRecord(option) && option.id === "agent");
+  return isRecord(agent) && Array.isArray(agent.options)
+    ? agent.options.map((option) => (isRecord(option) ? option.value : undefined))
+    : undefined;
+}
+
+test("lists the agents of the folder passed to the config route", {
+  skip: gitAvailable ? false : "git is not on PATH"
+}, async (t) => {
+  const server = await startTestServer(t, { agentOptions: true });
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "agent-folder-repo"), { "a.txt": "a\n" });
+  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  const config = (query: string) => fetch(`${server.baseUrl}/api/config${query}`, { headers: server.headers });
+  assert.deepEqual(agentOptionValues(await (await config("")).json()), ["", "reviewer"]);
+  const repoResponse = await config(`?repository=${encodeURIComponent(repo)}`);
+  assert.equal(repoResponse.status, 200);
+  assert.deepEqual(agentOptionValues(await repoResponse.json()), ["", "repo-agent"]);
+  assert.equal((await config(`?repository=${encodeURIComponent("/")}`)).status, 403);
+});
+
+test("moving a conversation to another folder lists that folder's agents", {
+  skip: gitAvailable ? false : "git is not on PATH",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, agentOptions: true });
+  assert.equal((await server.post("messages", { text: "first" })).status, 200);
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "moved-agents"), { "a.txt": "a\n" });
+  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  const moved = await server.post("working-directory", { repository: repo });
+  assert.equal(moved.status, 200);
+  assert.deepEqual(agentOptionValues(await moved.json()), ["", "repo-agent"]);
+});
+
 describe("browser UI flows 5", { concurrency: 4 }, () => {
+test("a new conversation lists the agents of the repository picked in the Changes panel", {
+  skip: !existsSync(chromePath)
+    ? "Chrome is not installed; set CHROME_BIN to run browser tests"
+    : gitAvailable ? false : "git is not on PATH",
+  timeout: 60_000
+}, async (t) => {
+  const server = await startTestServer(t, { existingSession: true, nativeHistory: { events: [] }, agentOptions: true });
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "agent-app"), { "a.txt": "a\n" });
+  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const agentValues = `Array.from(document.querySelectorAll("#agent-options button[data-value]"), (option) => option.dataset.value).join(",")`;
+  await waitFor(`Boolean(document.querySelector('[data-session-id="session-1"]'))`);
+  await evaluate(`document.querySelector("#new-chat").click()`);
+  await waitFor(`!document.querySelector("#prompt-input").disabled && ${agentValues} === ",reviewer"`);
+
+  await evaluate(`document.querySelector("#changes-toggle").click()`);
+  await waitFor(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
+    .some((option) => option.dataset.root === ${JSON.stringify(repo)})`);
+  await evaluate(`document.querySelector("#changes-repository").click()`);
+  await waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
+  await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
+    .find((option) => option.dataset.root === ${JSON.stringify(repo)}).click()`);
+  await waitFor(`document.querySelector("#changes-repository-label").textContent === "agent-app"`);
+  await waitFor(`${agentValues} === ",repo-agent"`);
+
+  // The agent row sits in the more menu between Attach files and Terminal, which sits above Repository.
+  const menu = await evaluate(`Array.from(document.querySelector("#composer-more-menu").children)
+    .filter((element) => element.tagName !== "TEMPLATE").map((element) => element.id)`);
+  assert.ok(Array.isArray(menu));
+  const agentAt = menu.indexOf("agent-toggle");
+  assert.equal(menu[agentAt - 1], "attach-files");
+  assert.equal(menu[agentAt + 1], "agent-options");
+  assert.equal(menu[agentAt + 2], "terminal-action");
+  assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
+});
+
+test("picking a repository keeps the composer usable while its agents load", {
+  skip: !existsSync(chromePath)
+    ? "Chrome is not installed; set CHROME_BIN to run browser tests"
+    : gitAvailable ? false : "git is not on PATH",
+  timeout: 60_000
+}, async (t) => {
+  const server = await startTestServer(t, { existingSession: true, nativeHistory: { events: [] }, agentOptions: true });
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "loading-agents"), { "a.txt": "a\n" });
+  await writeFile(path.join(repo, "agent-folder"), "repo-agent\n");
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, `
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (resource, init) => {
+      if (typeof resource === "string" && resource.includes("repository=") && !window.agentsHeld) {
+        window.agentsHeld = true;
+        await new Promise((resolve) => { window.releaseAgents = resolve; });
+      }
+      return nativeFetch(resource, init);
+    };
+  `);
+  const agentValues = `Array.from(document.querySelectorAll("#agent-options button[data-value]"), (option) => option.dataset.value).join(",")`;
+  await waitFor(`Boolean(document.querySelector('[data-session-id="session-1"]'))`);
+  await evaluate(`document.querySelector("#new-chat").click()`);
+  await waitFor(`!document.querySelector("#prompt-input").disabled && ${agentValues} === ",reviewer"`);
+
+  await evaluate(`document.querySelector("#changes-toggle").click()`);
+  await waitFor(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
+    .some((option) => option.dataset.root === ${JSON.stringify(repo)})`);
+  await evaluate(`document.querySelector("#changes-repository").click()`);
+  await waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
+  await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
+    .find((option) => option.dataset.root === ${JSON.stringify(repo)}).click()`);
+  await waitFor(`typeof window.releaseAgents === "function"`);
+  // While the folder's agents are read, the composer stays usable and the previous folder's agents are hidden.
+  assert.equal(await evaluate(`document.querySelector("#send-prompt").disabled`), false);
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").disabled`), false);
+  assert.equal(await evaluate(`document.querySelector("#agent-toggle").hidden`), true);
+
+  await evaluate(`window.releaseAgents()`);
+  await waitFor(`${agentValues} === ",repo-agent"`);
+  assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
+});
+
 test("a repository picked for a new conversation becomes its working directory and is not repeated in its messages", {
   skip: !existsSync(chromePath)
     ? "Chrome is not installed; set CHROME_BIN to run browser tests"
@@ -6791,8 +6997,7 @@ test("a repository picked for a new conversation becomes its working directory a
   await evaluate(`document.querySelector("#prompt-input").value = "draft second";
     document.querySelector("#composer").requestSubmit();`);
   assert.deepEqual(await sentPromptTexts(server, 2), ["draft first", "draft second"]);
-  assert.equal((await server.requests())
-    .filter((request) => request.method === "session/new" && request.cwd === repo).length, 1);
+  assert.equal((await listedSessions(server)).filter((session) => session.cwd === repo).length, 1);
   await waitFor(`!document.querySelector("#prompt-input").disabled`);
   assert.doesNotMatch(String(await evaluate(`document.querySelector("#messages").textContent`)), /Your working directory changed/);
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
@@ -6842,9 +7047,8 @@ test("a repository picked for a new conversation stays its working directory whe
   await evaluate(`window.releaseCreation()`);
   assert.deepEqual(await sentPromptTexts(server, 1), [prompt]);
   await waitFor(`document.querySelector("#messages")?.textContent.includes("Done.")`);
-  const creationCwds = (await server.requests())
-    .filter((request) => request.method === "session/new" && request.cwd === repo);
-  assert.equal(creationCwds.length, 2);
+  const activeId = await evaluate(`document.querySelector("button.session-item.active")?.dataset.sessionId ?? null`);
+  assert.equal((await listedSessions(server)).find((session) => session.sessionId === activeId)?.cwd, repo);
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
 });
 
@@ -9571,13 +9775,13 @@ test("reconnect tools on a new conversation creates it in the picked repository 
   await waitFor(`!document.querySelector("#reconnect-tools").disabled`);
 
   const requests = await server.requests();
-  assert.equal(requests.filter((request) => request.method === "session/new" && request.cwd === repo).length, 1);
   assert.equal(requests.filter((request) => (
     request.method === "session/prompt" && request.text === "/mcp reload"
   )).length, 1);
   assert.equal(await evaluate(`document.querySelector("#prompt-input").value`), "unsent draft");
   const activeId = await evaluate(`document.querySelector("button.session-item.active")?.dataset.sessionId ?? null`);
   assert.ok(typeof activeId === "string" && activeId !== server.sessionId);
+  assert.equal((await listedSessions(server)).find((session) => session.sessionId === activeId)?.cwd, repo);
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
 });
 
@@ -9602,6 +9806,12 @@ test("reconnect tools on a new conversation is enabled again when creating the c
   await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
     .find((option) => option.dataset.root === ${JSON.stringify(repo)}).click()`);
   await waitFor(`document.querySelector("#changes-repository-label").textContent === "removed-app"`);
+  // The agent list of the picked folder is read before the folder is removed.
+  const readBy = Date.now() + 5_000;
+  while (!(await server.requests()).some((request) => request.method === "session/new" && request.cwd === repo) &&
+    Date.now() < readBy) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   // The picked repository is gone, so the server refuses to create the conversation in it.
   await rm(repo, { recursive: true, force: true });
 
@@ -9609,9 +9819,8 @@ test("reconnect tools on a new conversation is enabled again when creating the c
   await evaluate(`document.querySelector("#reconnect-tools").click()`);
   await waitFor(`document.querySelector("#messages").textContent.includes("outside the allowed roots")`);
   await waitFor(`!document.querySelector("#reconnect-tools").disabled`);
-  const requests = await server.requests();
-  assert.equal(requests.some((request) => request.method === "session/new" && String(request.cwd).endsWith("/removed-app")), false);
-  assert.equal(requests.some((request) => request.text === "/mcp reload"), false);
+  assert.equal((await listedSessions(server)).some((session) => session.cwd === repo), false);
+  assert.equal((await server.requests()).some((request) => request.text === "/mcp reload"), false);
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
 });
 
@@ -13303,7 +13512,7 @@ test("terminal opens from More actions for the selected repository and keeps its
   await waitFor(`document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
   assert.deepEqual(await evaluate(`[
     document.querySelector("#composer-more-button").click(),
-    Array.from(document.querySelectorAll("#composer-more-menu > button")).map((button) => button.id)
+    Array.from(document.querySelectorAll("#composer-more-menu > button:not([hidden])")).map((button) => button.id)
   ][1]`), ["eye-care-toggle", "keep-awake", "voices-open", "reconnect-tools", "attach-files", "terminal-action", "changes-toggle"]);
   await evaluate(`document.querySelector("#changes-toggle").click()`);
 

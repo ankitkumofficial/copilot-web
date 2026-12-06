@@ -2639,6 +2639,58 @@ button:disabled {
   background: var(--surface-hover);
 }
 
+.composer-more-value {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.composer-more-chevron {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: var(--muted);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+  transition: transform 120ms ease;
+}
+
+.composer-more-agent[aria-expanded="true"] .composer-more-chevron {
+  transform: rotate(90deg);
+}
+
+.composer-more-options {
+  display: grid;
+  padding-left: 14px;
+}
+
+.composer-more-options[hidden],
+.composer-more-agent[hidden] {
+  display: none;
+}
+
+.composer-more-option[aria-pressed="true"] {
+  font-weight: 600;
+}
+
+.composer-more-check {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+  visibility: hidden;
+}
+
+.composer-more-option[aria-pressed="true"] .composer-more-check {
+  visibility: visible;
+}
+
 .composer-more-item:disabled {
   color: var(--muted);
 }

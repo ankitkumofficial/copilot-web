@@ -141,7 +141,8 @@ export function initChangesPanel({
   terminal = null,
   filesPanel = null,
   notify = () => {},
-  onDecisionChange = () => {}
+  onDecisionChange = () => {},
+  onRepositoryChange = () => {}
 }) {
   const query = (selector) => document.querySelector(selector);
   const el = {
@@ -406,9 +407,10 @@ export function initChangesPanel({
         return;
       }
       action.addEventListener("click", () => openTerminal());
-      const attach = query("#attach-files");
-      if (attach) {
-        attach.after(action);
+      // Terminal sits right above Repository, so the agent picker can sit above Terminal.
+      const repositoryAction = query("#changes-toggle");
+      if (repositoryAction) {
+        repositoryAction.before(action);
       } else {
         query("#composer-more-menu")?.append(action);
       }
@@ -733,6 +735,7 @@ export function initChangesPanel({
       s.repository = root;
       s.repoToken += 1;
       s.status = null;
+      onRepositoryChange();
     }
   }
 
@@ -1109,6 +1112,7 @@ export function initChangesPanel({
     if (s.session) {
       updateRecord(s.session.sessionId, { choice: root });
     }
+    onRepositoryChange();
     render();
     s.loading = true;
     renderHeader();
@@ -2920,6 +2924,7 @@ export function initChangesPanel({
         s.repositoryChosen = true;
         updateRecord(sessionId, { choice: carried.root });
       }
+      onRepositoryChange();
       render();
       void refreshAll();
     },
