@@ -963,7 +963,7 @@ const cloudVoiceSampleText = {
 const cloudVoiceSamples = new Map();
 let cloudVoiceOptions = [];
 let cloudVoiceDefaults = null;
-let cloudVoiceStyleMaxLength = 200;
+let cloudVoiceStyleMaxLength = 210;
 let cloudVoiceSampleController = null;
 let cloudVoiceSampleSource = null;
 let cloudVoiceSampleGeneration = 0;
@@ -5699,7 +5699,7 @@ function applySpeechCapability() {
   cloudSpeechSupported = speech?.provider === "google";
   cloudVoiceOptions = Array.isArray(speech?.voices) ? speech.voices : [];
   cloudVoiceDefaults = speech?.defaults ?? null;
-  cloudVoiceStyleMaxLength = speech?.styleMaxLength ?? 200;
+  cloudVoiceStyleMaxLength = speech?.styleMaxLength ?? 210;
   if (elements.voicesDialog.open && elements.voicesTabs.childElementCount === 0) {
     renderCloudVoicesDialog();
   }

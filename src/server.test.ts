@@ -8540,6 +8540,8 @@ const mockGoogleSpeech = `
   };
 `;
 
+const defaultGermanTone = "Clear, natural, patient, friendly and conversational. Use standard German (Hochdeutsch) pronunciation, natural intonation, clear articulation and a moderate, learner-friendly pace. Read entirely in German.";
+
 test("reads selected text through Google Cloud, follows the Cloud TTS checkbox in Voices, and falls back silently", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
@@ -8582,7 +8584,9 @@ test("reads selected text through Google Cloud, follows the Cloud TTS checkbox i
 
   await evaluate(`document.querySelector("#speak-selection-de").click()`);
   await waitFor(`window.googleSpeechTest.sources.length === 1`);
-  assert.deepEqual(await evaluate(`window.googleSpeechTest.requests`), [{ text: "Guten Morgen", language: "de", voice: "Achird", style: "Clear, natural, patient, conversational and learner-friendly." }]);
+  assert.deepEqual(await evaluate(`window.googleSpeechTest.requests`), [
+    { text: "Guten Morgen", language: "de", voice: "Achird", style: defaultGermanTone }
+  ]);
   assert.equal(await evaluate(`document.querySelector("#speak-selection-de").dataset.state`), "speaking");
   assert.equal(await evaluate(`window.speechSynthesisTest.spoken.length`), 0);
   await evaluate(`window.googleSpeechTest.sources[0].onended()`);
@@ -8700,7 +8704,7 @@ test("chooses Gemini voices and tone in Voices, then uses them for samples and r
     text: "Here is how I will read your selected text aloud.",
     language: "en",
     voice: "Zephyr",
-    style: "clear, natural and conversational"
+    style: "Clear, natural, friendly and conversational. Use neutral English pronunciation, natural intonation, clear articulation and a comfortable speaking pace. Read entirely in English."
   }]);
   assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("copilot-web-cloud-voices"))`), {
     en: { voice: "Zephyr" },
@@ -8744,10 +8748,10 @@ test("chooses Gemini voices and tone in Voices, then uses them for samples and r
   await waitFor(`document.querySelector("#voices-dialog").open`);
   await evaluate(`document.querySelector("#voices-reset").click()`);
   assert.equal(await evaluate(`document.querySelector('input[name="voice-en"]:checked').value`), "Sulafat");
-  assert.equal(
-    await evaluate(`document.querySelector('#voices-sections input[type="text"][data-language="de"]').value`),
-    "Clear, natural, patient, conversational and learner-friendly."
-  );
+  assert.deepEqual(await evaluate(`(() => {
+    const tone = document.querySelector('#voices-panel-de input[type="text"]');
+    return { value: tone.value, fits: tone.value.length <= tone.maxLength };
+  })()`), { value: defaultGermanTone, fits: true });
   assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("copilot-web-cloud-voices"))`), {});
 });
 

@@ -106,9 +106,10 @@ remote service.
   selected text aloud in English or German. Click the same speaker again to
   stop; choosing the other one switches language. With
   `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` set, playback uses Gemini 3.8 Flash-Lite
-  TTS on Google Cloud (Vertex AI) and the speaker shows a cloud badge, because the
-  selected text is sent to Google. Turn off **Cloud TTS** in **Voices** to use
-  local voices instead. Without the variable, playback uses the browser's
+  TTS on Google Cloud (Vertex AI) with the language set to `en-US` for **EN** or
+  `de-DE` for **DE**. The speaker shows a cloud badge because the selected text
+  is sent to Google. Turn off **Cloud TTS** in **Voices** to use local voices
+  instead. Without the variable, playback uses the browser's
   built-in speech synthesis with a local system voice for that language
   (preferring en-US and de-DE); it never falls back to another language or to a
   remote/cloud voice. If no matching local voice is installed, the speaker is
@@ -173,7 +174,7 @@ remote service.
   voices and sends no selected text to Google. Without the variable, the checkbox
   is disabled and its hover text says Cloud TTS is not set. English and German
   each have a tab that lists the 30 prebuilt Gemini voices, with **Play** for a
-  short sample and an optional tone of up to 200 characters. Samples send their
+  short sample and an optional tone of up to 210 characters. Samples send their
   text to Google, are cached for the session, and are off while Cloud TTS is
   turned off. Choices are saved in the browser, and the server accepts only the
   listed voice names.

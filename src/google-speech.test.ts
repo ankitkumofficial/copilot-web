@@ -7,6 +7,7 @@ import {
   createGoogleSpeech,
   loadSpeechCredentials,
   parseSpeechSettings,
+  speechDefaults,
   SpeechSettingsError,
   SpeechUpstreamError,
   splitSpeechText,
@@ -81,10 +82,15 @@ test("synthesizes each piece with Gemini TTS and joins the WAV audio in text ord
   assert.equal(audio.readUInt32LE(24), 24_000);
   assert.equal(audio.subarray(44).toString(), "aaaabbbb");
   const speechRequest = (text: string) => ({
-    contents: [{ role: "user", parts: [{ text, speechMetadata: { style: "Clear, natural, patient, conversational and learner-friendly." } }] }],
+    contents: [{ role: "user", parts: [{
+      text,
+      speechMetadata: {
+        style: "Clear, natural, patient, friendly and conversational. Use standard German (Hochdeutsch) pronunciation, natural intonation, clear articulation and a moderate, learner-friendly pace. Read entirely in German."
+      }
+    }] }],
     generationConfig: {
       responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { voice: "Achird" } }
+      speechConfig: { languageCode: "de-DE", voiceConfig: { voice: "Achird" } }
     }
   });
   assert.deepEqual(requests.map((request) => request.data), [speechRequest(longA), speechRequest(longB)]);
@@ -199,7 +205,7 @@ test("loads a service account key and rejects broken files without echoing their
   await assert.rejects(loadSpeechCredentials(withoutProjectPath), /project_id/);
 });
 
-test("sends the chosen voice and tone, and omits the tone when it is blank", async () => {
+test("sends the selected locale with the chosen voice and tone, omitting a blank tone", async () => {
   const requests: object[] = [];
   const client: SpeechRequestClient = {
     async request<T>(options: { url: string; method: "POST"; data: object; timeout: number }) {
@@ -215,22 +221,25 @@ test("sends the chosen voice and tone, and omits the tone when it is blank", asy
   assert.deepEqual(requests, [
     {
       contents: [{ role: "user", parts: [{ text: "Hi." }] }],
-      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { voice: "Zephyr" } } }
+      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { languageCode: "en-US", voiceConfig: { voice: "Zephyr" } } }
     },
     {
       contents: [{ role: "user", parts: [{ text: "Hallo.", speechMetadata: { style: "calm and warm" } }] }],
-      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { voice: "Kore" } } }
+      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { languageCode: "de-DE", voiceConfig: { voice: "Kore" } } }
     }
   ]);
 });
 
-test("accepts only listed voices and one-line tones of up to 200 characters", () => {
+test("accepts the default tones, and limits custom tones to one line of up to 210 characters", () => {
   assert.deepEqual(parseSpeechSettings({}), {});
   assert.deepEqual(parseSpeechSettings({ voice: "Kore", style: " warm " }), { voice: "Kore", style: "warm" });
-  assert.equal(parseSpeechSettings({ style: "x".repeat(200) }).style, "x".repeat(200));
+  for (const { style } of Object.values(speechDefaults)) {
+    assert.equal(parseSpeechSettings({ style }).style, style);
+  }
+  assert.equal(parseSpeechSettings({ style: "x".repeat(210) }).style, "x".repeat(210));
   assert.throws(() => parseSpeechSettings({ voice: "Unknown" }),
     (error: unknown) => error instanceof SpeechSettingsError && error.code === "invalid_voice");
-  assert.throws(() => parseSpeechSettings({ style: "x".repeat(201) }),
+  assert.throws(() => parseSpeechSettings({ style: "x".repeat(211) }),
     (error: unknown) => error instanceof SpeechSettingsError && error.code === "invalid_style");
   assert.throws(() => parseSpeechSettings({ style: "calm\nwarm" }),
     (error: unknown) => error instanceof SpeechSettingsError && error.code === "invalid_style");

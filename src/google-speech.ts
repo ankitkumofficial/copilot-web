@@ -45,14 +45,19 @@ export const defaultSpeechVoices = {
 
 export type SpeechLanguage = keyof typeof defaultSpeechVoices;
 
+const speechLanguageCodes = {
+  en: "en-US",
+  de: "de-DE"
+} as const satisfies Record<SpeechLanguage, string>;
+
 export const maximumSpeechTextBytes = 20_000;
-export const maximumSpeechStyleLength = 200;
+export const maximumSpeechStyleLength = 210;
 const maximumSynthesisBytes = 4_500;
 const synthesisTimeoutMs = 60_000;
 const speechModel = "gemini-3.8-flash-lite-tts";
 const defaultSpeechStyles = {
-  en: "clear, natural and conversational",
-  de: "Clear, natural, patient, conversational and learner-friendly."
+  en: "Clear, natural, friendly and conversational. Use neutral English pronunciation, natural intonation, clear articulation and a comfortable speaking pace. Read entirely in English.",
+  de: "Clear, natural, patient, friendly and conversational. Use standard German (Hochdeutsch) pronunciation, natural intonation, clear articulation and a moderate, learner-friendly pace. Read entirely in German."
 } as const satisfies Record<SpeechLanguage, string>;
 export const speechDefaults = Object.fromEntries(
   Object.entries(defaultSpeechVoices).map(([language, voice]) => [
@@ -175,6 +180,7 @@ export function createGoogleSpeech(credentials: SpeechKey, auth?: SpeechAuth): G
     async synthesize(language, text, settings = {}) {
       const client = await speechAuth.getClient();
       const speech = {
+        language,
         voice: settings.voice ?? defaultSpeechVoices[language],
         style: settings.style ?? defaultSpeechStyles[language]
       };
@@ -240,7 +246,7 @@ interface GenerateContentResponse {
 async function synthesizePiece(
   client: SpeechRequestClient,
   url: string,
-  speech: { voice: SpeechVoice; style: string },
+  speech: { language: SpeechLanguage; voice: SpeechVoice; style: string },
   text: string
 ): Promise<SpeechClip> {
   let response: { data: GenerateContentResponse };
@@ -252,7 +258,10 @@ async function synthesizePiece(
         contents: [{ role: "user", parts: [speech.style === "" ? { text } : { text, speechMetadata: { style: speech.style } }] }],
         generationConfig: {
           responseModalities: ["AUDIO"],
-          speechConfig: { voiceConfig: { voice: speech.voice } }
+          speechConfig: {
+            languageCode: speechLanguageCodes[speech.language],
+            voiceConfig: { voice: speech.voice }
+          }
         }
       },
       timeout: synthesisTimeoutMs
