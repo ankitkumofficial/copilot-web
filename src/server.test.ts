@@ -5863,6 +5863,61 @@ test("changes view lists staged and unstaged files, stages and unstages them, re
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
 });
 
+test("changes diff edits its file in the file preview and reloads the diff after saving", {
+  skip: !existsSync(chromePath)
+    ? "Chrome is not installed; set CHROME_BIN to run browser tests"
+    : gitAvailable ? false : "git is not on PATH",
+  timeout: 60_000
+}, async (t) => {
+  const server = await startTestServer(t, { existingSession: true, nativeHistory: { events: [] } });
+  const repo = await createTestRepository(path.join(server.projectsDirectory, "app"), {
+    "src/a.txt": "one\ntwo\n",
+    "gone.txt": "bye\n"
+  });
+  await writeFile(path.join(repo, "src", "a.txt"), "one\nTWO\nthree\n");
+  await rm(path.join(repo, "gone.txt"));
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+
+  await waitFor(`Boolean(document.querySelector('[data-session-id="session-1"]'))`);
+  await evaluate(`document.querySelector('[data-session-id="session-1"]').click()`);
+  await waitFor(`document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
+  await evaluate(`document.querySelector("#changes-toggle").click()`);
+  await evaluate(`document.querySelector("#repository-tab-changes").click()`);
+  await evaluate(`document.querySelector("#changes-repository").click()`);
+  await waitFor(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]")).some((option) => option.dataset.root === ${JSON.stringify(repo)})`);
+  await waitFor(`document.querySelector("#changes-list").textContent.includes("Choose a repository")`);
+  await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
+    .find((option) => option.dataset.root === ${JSON.stringify(repo)}).click()`);
+  await waitFor(`document.querySelectorAll("#changes-list [role=option]").length === 2`);
+
+  // A deleted file has no text to edit, so its diff keeps Edit hidden.
+  await evaluate(`document.querySelector('[data-key="unstaged:gone.txt"]').click()`);
+  await waitFor(`document.querySelector("#changes-diff-title").textContent === "gone.txt"`);
+  assert.equal(await evaluate(`document.querySelector("#changes-edit").hidden`), true);
+
+  await evaluate(`document.querySelector('[data-key="unstaged:src/a.txt"]').click()`);
+  await waitFor(`document.querySelector("#changes-diff-title").textContent === "src/a.txt" &&
+    document.querySelector("#changes-diff-body").textContent.includes("three")`);
+  assert.equal(await evaluate(`document.querySelector("#changes-reset").nextElementSibling.id`), "changes-edit");
+  assert.equal(await evaluate(`document.querySelector("#changes-edit").hidden`), false);
+
+  await evaluate(`document.querySelector("#changes-edit").click()`);
+  await waitFor(`document.querySelector("#image-preview-dialog").open && Boolean(document.querySelector(".file-preview-editor"))`);
+  assert.equal(await evaluate(`document.querySelector(".file-preview-editor").value`), "one\nTWO\nthree\n");
+  await evaluate(`(() => {
+    const editor = document.querySelector(".file-preview-editor");
+    editor.value = ${JSON.stringify("one\nTWO\nfour\n")};
+    editor.dispatchEvent(new Event("input"));
+  })()`);
+  await evaluate(`document.querySelector("#file-preview-save").click()`);
+  await waitFor(`document.querySelector("#changes-diff-body").textContent.includes("four")`);
+  assert.equal(await readFile(path.join(repo, "src", "a.txt"), "utf8"), "one\nTWO\nfour\n");
+  await evaluate(`document.querySelector("#image-preview-dialog").close()`);
+  await waitFor(`!document.querySelector("#image-preview-dialog").open`);
+  assert.equal(await evaluate(`document.querySelector("#changes-diff-title").textContent`), "src/a.txt");
+  assert.equal(await evaluate(`document.querySelector("#changes-edit").hidden`), false);
+});
+
 test("changes view follows the repository of the latest edit until a repository is picked", {
   skip: !existsSync(chromePath)
     ? "Chrome is not installed; set CHROME_BIN to run browser tests"

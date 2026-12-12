@@ -140,6 +140,7 @@ export function initChangesPanel({
   changeWorkingDirectory,
   terminal = null,
   filesPanel = null,
+  openFileEditor = () => {},
   notify = () => {},
   onDecisionChange = () => {},
   onRepositoryChange = () => {}
@@ -173,6 +174,7 @@ export function initChangesPanel({
     terminalAction: null,
     stage: query("#changes-stage"),
     reset: query("#changes-reset"),
+    edit: query("#changes-edit"),
     summary: query("#changes-summary-text"),
     filter: query("#changes-filter"),
     warnings: query("#changes-warnings"),
@@ -1740,6 +1742,7 @@ export function initChangesPanel({
     if (resetTarget) {
       el.reset.title = resetButtonTitle(resetTarget);
     }
+    el.edit.hidden = !canEditOpenFile(entry);
     el.wrap.setAttribute("aria-pressed", String(s.wrap));
     el.full.setAttribute("aria-pressed", String(s.full));
     el.diffBody.classList.toggle("diff-wrap", s.wrap);
@@ -1833,6 +1836,13 @@ export function initChangesPanel({
     const firstChange = firstHunk?.lines.find((line) => line.type === "add")?.newLine ?? firstHunk?.newStart ?? 1;
     el.openEditor.href = editorUrl(template, joinPath(s.repository, file.path), firstChange);
     el.openEditor.hidden = false;
+  }
+
+  // Deleted files, folders, binary files, and files too large to diff have no text for the file editor.
+  function canEditOpenFile(entry) {
+    const diff = s.diff;
+    return entry?.status !== "deleted" && diff?.status !== "deleted" &&
+      !entry?.directory && !diff?.directory && !diff?.binary && !diff?.tooLarge;
   }
 
   // ---- diff text selection ---------------------------------------------
@@ -2192,6 +2202,14 @@ export function initChangesPanel({
     insertIntoComposer(
       `The attached ${name} is the uncommitted diff${hunk ? " hunk" : ""} of \`${file.path}\` in \`${s.repository}\`.`
     );
+  }
+
+  function editOpenFile() {
+    const file = s.openFile;
+    if (!file || !s.repository) {
+      return;
+    }
+    openFileEditor(joinPath(s.repository, file.path), basename(file.path));
   }
 
   async function copyText(text, label) {
@@ -2647,6 +2665,7 @@ export function initChangesPanel({
     }
   });
   el.reset.addEventListener("click", () => resetActive(false));
+  el.edit.addEventListener("click", editOpenFile);
   el.filter.addEventListener("input", () => {
     s.filter = el.filter.value.trim();
     renderList();
@@ -2941,6 +2960,14 @@ export function initChangesPanel({
       }
       window.clearTimeout(s.toolRefreshTimer);
       void refreshViews();
+    },
+    // Saving a file changes the diff on screen; applyStatus reloads it only when its counts change, so it is read again here.
+    notifyFileSaved() {
+      if (!s.open) {
+        return;
+      }
+      refreshStatusAndRender();
+      void loadDiff();
     },
     forgetSession(sessionId) {
       repositoryRecords.delete(sessionId);

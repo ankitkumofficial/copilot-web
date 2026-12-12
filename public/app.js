@@ -6,7 +6,7 @@ import {
   tableDelimiterAlignments
 } from "./prompt-editor.js";
 import { initChangesPanel } from "./changes-panel.js";
-import { initFilesPanel } from "./files-panel.js";
+import { fileReference, initFilesPanel } from "./files-panel.js";
 import { initTerminalPanel } from "./terminal-panel.js";
 import { initEyeCare } from "./eye-care.js";
 
@@ -4848,6 +4848,7 @@ async function saveFilePreviewEdit() {
       view.mode
     );
     elements.filePreviewEdit.focus();
+    changesPanel?.notifyFileSaved();
   } catch (error) {
     if (requestSequence !== filePreviewRequestSequence || filePreviewEditSession !== session) {
       return;
@@ -4870,7 +4871,7 @@ function cancelFilePreviewEdit() {
   elements.filePreviewEdit.focus();
 }
 
-async function openLocalFilePreview(url, fallbackName) {
+async function openLocalFilePreview(url, fallbackName, { edit = false } = {}) {
   const requestSequence = ++filePreviewRequestSequence;
   const lineRange = previewLineRangeFromUrl(url);
   revokeFilePreviewObjectUrl();
@@ -4907,6 +4908,9 @@ async function openLocalFilePreview(url, fallbackName) {
         ? { reference, version: preview.version }
         : null;
       showTextFilePreview(preview.name, preview.text, lineRange, editable);
+      if (edit) {
+        startFilePreviewEdit();
+      }
       return;
     }
     if (typeof preview.data !== "string") {
@@ -10841,6 +10845,11 @@ changesPanel = initChangesPanel({
   api,
   terminal: terminalPanel,
   filesPanel,
+  openFileEditor: (absolutePath, name) => void openLocalFilePreview(
+    localFilePreviewUrl(fileReference(absolutePath)),
+    name,
+    { edit: true }
+  ),
   insertIntoComposer,
   addSelection: addComposerSelection,
   changeWorkingDirectory,

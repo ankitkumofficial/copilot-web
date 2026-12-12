@@ -41,7 +41,7 @@ function hasHiddenSegment(relativePath) {
 }
 
 // Preview requests split plain paths at ?, # and %, so the path travels as a file: reference with each segment encoded.
-function fileReference(absolutePath) {
+export function fileReference(absolutePath) {
   return `file://${absolutePath.split("/").map((segment) => encodeURIComponent(segment)).join("/")}`;
 }
 

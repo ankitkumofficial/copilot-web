@@ -264,7 +264,9 @@ remote service.
   heading moves the staged files listed there back to unstaged. An unstaged
   file's row and its diff (beside **Stage**) also have a **Reset** button: after
   confirmation it discards that file's unstaged changes, or deletes the file if Git
-  doesn't track it yet. The panel shows status,
+  doesn't track it yet. The diff's **Edit** button, next to **Reset**, opens the file in
+  the file preview editor and reloads the diff after you save; it is hidden for deleted
+  files, folders, binary files, and files too large to diff. The panel shows status,
   line counts, renames, and renders unified diffs with line numbers. It offers
   **Ask Copilot** (inserts a reference into the message without sending),
   **Attach diff**, copy actions, a wrap toggle, and a full-file view. Selected
