@@ -273,6 +273,8 @@ export function initChangesPanel({
   };
   // A repository chosen before its conversation existed, handed to the session created from it.
   let repositoryCarry = null;
+  // The repository picked in the composer, kept while other conversations are open and restored when a composer is shown again.
+  let composerRepository = null;
   // Each conversation's repository record (explicit pick and pending decision), mirrored from the server so it follows the user to any browser.
   const repositoryRecords = new Map();
   // Conversations whose record has been read from the server, and changes made before that read, merged in once it arrives.
@@ -1113,6 +1115,8 @@ export function initChangesPanel({
     el.panel.dataset.view = "list";
     if (s.session) {
       updateRecord(s.session.sessionId, { choice: root });
+    } else {
+      composerRepository = root;
     }
     onRepositoryChange();
     render();
@@ -2942,6 +2946,9 @@ export function initChangesPanel({
         setRepository(carried.root);
         s.repositoryChosen = true;
         updateRecord(sessionId, { choice: carried.root });
+      } else if (!sessionId && composerRepository) {
+        setRepository(composerRepository);
+        s.repositoryChosen = true;
       }
       onRepositoryChange();
       render();
@@ -2984,6 +2991,20 @@ export function initChangesPanel({
       repositoryCarry = explicit && s.repository && toSessionId && (s.session?.sessionId ?? null) === (fromSessionId ?? null)
         ? { sessionId: toSessionId, root: s.repository }
         : null;
+      // The composer's pick now belongs to the conversation it started, so the next composer starts without it.
+      if (!fromSessionId) {
+        composerRepository = null;
+      }
+    },
+    // Drops the composer's pick, including the one shown while the composer is open.
+    forgetComposerRepository() {
+      composerRepository = null;
+      if (!s.session && s.repositoryChosen) {
+        s.repositoryChosen = false;
+        setRepository(null);
+        render();
+        void refreshAll();
+      }
     }
   };
 }

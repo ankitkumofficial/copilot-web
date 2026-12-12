@@ -1719,6 +1719,10 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false, { re
       composer.configOptions = repositoryChanged ? retainedConfigOptions : previousConfigOptions;
       renderConfigurationControls();
       showError(error);
+      // A picked repository the server no longer allows is dropped, so the composer falls back to the projects folder.
+      if (repository && error.code === "repository_not_allowed") {
+        changesPanel?.forgetComposerRepository();
+      }
     }
     return false;
   } finally {
@@ -8681,6 +8685,8 @@ async function startNewConversation({ discardDraft = false } = {}) {
   state.composer.activeSessionIsNew = true;
   if (preserveSettings) {
     state.composer.configOverrides = pendingConfigOverrides;
+  } else {
+    changesPanel?.forgetComposerRepository();
   }
   activateComposerConversation();
   void loadContextDefaults(state.selectedContext, !preserveSettings);
