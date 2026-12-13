@@ -6652,6 +6652,10 @@ test("changes view offers a repository picker for an unsent conversation and sup
 }, async (t) => {
   const server = await startTestServer(t, { existingSession: true });
   const first = await createTestRepository(path.join(server.projectsDirectory, "first"), { "a.txt": "a\n" });
+  testGit(first, "remote", "add", "origin", ".");
+  testGit(first, "update-ref", "refs/remotes/origin/main", "HEAD");
+  testGit(first, "branch", "--set-upstream-to=origin/main");
+  testGit(first, "commit", "--allow-empty", "-qm", "local commit");
   await createTestRepository(path.join(server.projectsDirectory, "second"), { "b.txt": "b\n" });
   const nested = await createTestRepository(path.join(server.projectsDirectory, "team", "service"), { "api.txt": "api\n" });
   await writeFile(path.join(first, "a.txt"), "changed\n");
@@ -6662,10 +6666,11 @@ test("changes view offers a repository picker for an unsent conversation and sup
   await evaluate(`document.querySelector("#changes-toggle").click()`);
   await evaluate(`document.querySelector("#repository-tab-changes").click()`);
   await waitFor(`document.querySelectorAll("#changes-repository-menu [role=treeitem]").length === 3`);
-  await evaluate(`document.querySelector("#changes-repository").click()`);
-  await waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
   assert.match(String(await evaluate(`document.querySelector("#changes-list").textContent`)), /Choose a repository/);
   assert.equal(await evaluate(`document.querySelector("#changes-repository-label").textContent`), "Choose a repository");
+  await evaluate(`document.querySelector("#repository-tab-current-changes").click()`);
+  await evaluate(`document.querySelector("#changes-repository").click()`);
+  await waitFor(`document.querySelector("#changes-repository-menu").hidden === false`);
   const itemNames = `Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
     .map((item) => item.getAttribute("aria-label") ?? item.textContent)`;
   // Folders start collapsed, so the nested repository stays hidden until its folder is expanded.
@@ -6683,6 +6688,9 @@ test("changes view offers a repository picker for an unsent conversation and sup
 
   await evaluate(`Array.from(document.querySelectorAll("#changes-repository-menu [role=treeitem]"))
     .find((option) => option.dataset.root === ${JSON.stringify(first)}).click()`);
+  await waitFor(`document.querySelector("#changes-branch").textContent === "main ↑1"`);
+  assert.equal(await evaluate(`document.querySelector("#changes-list").textContent`), "Files this conversation edits appear here.");
+  await evaluate(`document.querySelector("#repository-tab-changes").click()`);
   await waitFor(`document.querySelectorAll("#changes-list [role=option]").length === 2`);
   assert.equal(await evaluate(`document.querySelector("#changes-repository-label").textContent`), "first");
   await evaluate(`document.querySelector("#changes-list").focus()`);

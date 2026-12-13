@@ -308,9 +308,10 @@ remote service.
   with the arrow keys. Repositories up to three levels deep are listed; folders
   inside a repository and hidden or `node_modules` folders are not searched. A
   repository you pick takes precedence over the automatic choice and is remembered
-  per conversation. A repository picked before a new conversation's first message
-  becomes that conversation's working directory, so Copilot starts there and the
-  message is sent unchanged. In a conversation that already has messages, picking a
+  per conversation. Picking a repository for a new conversation shows its branch
+  and any ahead or behind counts right away. The picked repository becomes the
+  conversation's working directory, so Copilot starts there and the message is
+  sent unchanged. In a conversation that already has messages, picking a
   repository reloads the conversation in that directory and shows a notice in the
   transcript. The next normal message then tells Copilot once that its working
   directory changed (slash commands wait for that message). The picker is locked

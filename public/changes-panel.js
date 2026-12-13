@@ -832,7 +832,7 @@ export function initChangesPanel({
 
   function refreshStatus() {
     const repository = s.repository;
-    if (!repository || changesScopeKey() === "none") {
+    if (!repository) {
       return Promise.resolve();
     }
     const key = currentStatusKey();
@@ -846,6 +846,7 @@ export function initChangesPanel({
     const sessionId = changesSessionId();
     const pending = (async () => {
       try {
+        // The draft's Current changes tab uses unscoped status for the repository header, not its file list.
         const scope = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : "";
         const status = await api(`/api/git/status?repo=${encodeURIComponent(repository)}${scope}`);
         // A read that overlapped a stage or unstage may show the index from before the change; a read for another view is not shown.
@@ -1164,7 +1165,7 @@ export function initChangesPanel({
   }
 
   function announceSummary() {
-    if (!statusIsCurrent()) {
+    if (!statusIsCurrent() || changesScopeKey() === "none") {
       return;
     }
     const count = s.status.totals?.files ?? 0;
