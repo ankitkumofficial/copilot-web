@@ -176,7 +176,7 @@ remote service.
   returning to the tab or refreshing retries a failed request.
   It requires a supported browser and HTTPS or localhost; unsupported browsers
   show a disabled button. Manual and company-enforced locks are unaffected.
-- **Voices…** in the **More actions** (⋯) menu, directly below **Keep awake**,
+- **Voices** in the **More actions** (⋯) menu, directly below **Keep awake**,
   opens the **Voices** dialog. Its **Use Cloud TTS** checkbox turns reading
   aloud with Gemini TTS on Google Cloud on or off. It is on by default when
   `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` is set; turning it off uses local system
@@ -671,6 +671,21 @@ The composer displays account-level premium quota separately from the active
 session's AI-credit usage. Quota is retrieved with the authenticated GitHub CLI at
 startup and refreshed whenever an AI-credit usage update arrives. If `gh` cannot
 retrieve quota, the composer shows a warning in place of the numbers.
+
+Quota is shown in compact form (for example `19.02K / 30K`) followed by the
+credits used today. Today's usage is derived from successive quota readings and
+stored in `~/.copilot-web/quota-daily.json`; it covers the server's local day
+and starts at local midnight, or at the first reading if tracking began later
+that day.
+
+Hover the quota for a table of used, budget, and left AIC for the account overall,
+today, and to date. Working days are
+Monday to Friday minus the days off you select on the calendar under More actions
+→ Days off. The daily budget is the monthly allowance divided by those working days.
+The working-day number counts weekdays through today minus the selected days off
+that have already passed, and the AIC limit to date is that number multiplied by
+the daily budget. Days off are saved in `~/.copilot-web/quota-settings.json` with
+the date they were saved on; selections saved in an earlier month count as none.
 
 | Variable | Default | Description |
 | --- | --- | --- |

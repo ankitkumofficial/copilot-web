@@ -804,7 +804,7 @@ fs.appendFileSync(
   JSON.stringify(process.argv.slice(2)) + "\\n"
 );
 if (process.env.TEST_GH_MODE === "success") {
-  process.stdout.write(JSON.stringify({ used: 12.06, total: 300 }) + "\\n");
+  process.stdout.write(JSON.stringify({ used: 12.06, total: 300, resetDate: "2027-01-01T00:00:00.000Z" }) + "\\n");
 } else {
   process.stderr.write("gh auth login required\\n");
   process.exitCode = 1;
@@ -1838,19 +1838,122 @@ test("rejects unlisted voices and multi-line tones before calling Google", async
   assert.equal((await multiLineTone.json() as { code?: string }).code, "invalid_style");
 });
 
+interface QuotaResponse {
+  used: number;
+  total: number;
+  today?: { used: number; since: string | null };
+  pace: {
+    offDays: number;
+    daysOff: string[];
+    workingDays: number;
+    workingDay: number;
+    dailyBudget: number;
+    limitToDate: number;
+  };
+}
+
 test("retrieves account quota through the authenticated GitHub CLI", async (t) => {
   const server = await startTestServer(t, { quotaCommand: "success" });
   const response = await fetch(`${server.baseUrl}/api/quota`, { headers: server.headers });
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { used: 12.06, total: 300 });
+  const quota = await response.json() as QuotaResponse;
+  assert.equal(quota.used, 12.06);
+  assert.equal(quota.total, 300);
+  assert.equal(typeof quota.today?.since, "string");
+  assert.equal(quota.pace.offDays, 0);
+  assert.ok(quota.pace.workingDays >= 1 && quota.pace.workingDays <= 23);
+  assert.ok(quota.pace.workingDay >= 0 && quota.pace.workingDay <= quota.pace.workingDays);
+  assert.ok(Math.abs(quota.pace.dailyBudget - 300 / quota.pace.workingDays) < 1e-9);
+  assert.ok(Math.abs(quota.pace.limitToDate - quota.pace.dailyBudget * quota.pace.workingDay) < 1e-9);
   assert.deepEqual(await server.githubCliRequests(), [[
     "api",
     "-H",
     "X-GitHub-Api-Version: 2025-04-01",
     "/copilot_internal/user",
     "--jq",
-    "(.quota_snapshots.premium_models // .quota_snapshots.premium_interactions) as $q | {used: ($q.entitlement - $q.remaining), total: $q.entitlement}"
+    "(.quota_snapshots.premium_models // .quota_snapshots.premium_interactions) as $q | {used: ($q.entitlement - $q.remaining), total: $q.entitlement, resetDate: .quota_reset_date_utc}"
   ]]);
+  const persisted: unknown = JSON.parse(
+    await readFile(path.join(server.directory, "home", ".copilot-web", "quota-daily.json"), "utf8")
+  );
+  assert.ok(isRecord(persisted));
+  assert.equal(persisted.lastUsed, 12.06);
+});
+
+function isoDate(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function monthDays(year: number, monthIndex: number): Array<{ date: string; weekend: boolean }> {
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  return Array.from({ length: daysInMonth }, (_, index) => {
+    const date = new Date(year, monthIndex, index + 1);
+    return { date: isoDate(date), weekend: date.getDay() === 0 || date.getDay() === 6 };
+  });
+}
+
+test("saves days off for the current month and keeps them across a restart", async (t) => {
+  const server = await startTestServer(t, { quotaCommand: "success" });
+  const now = new Date();
+  const [first = "", second = ""] = monthDays(now.getFullYear(), now.getMonth())
+    .filter((day) => !day.weekend)
+    .map((day) => day.date);
+  const daysOff = [{ date: first, amount: 1 }, { date: second, amount: 0.5 }];
+  const saved = await fetch(`${server.baseUrl}/api/quota/settings`, {
+    method: "PUT",
+    headers: server.headers,
+    body: JSON.stringify({ daysOff })
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { daysOff });
+
+  const restarted = await startTestServer(t, { quotaCommand: "success", reuseDirectory: server.directory });
+  const response = await fetch(`${restarted.baseUrl}/api/quota`, { headers: restarted.headers });
+  const quota = await response.json() as QuotaResponse;
+  assert.deepEqual(quota.pace.daysOff, daysOff);
+  assert.equal(quota.pace.offDays, 1.5);
+});
+
+test("ignores days off saved in an earlier month", async (t) => {
+  const server = await startTestServer(t, { quotaCommand: "success" });
+  const now = new Date();
+  const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const lastMonthWeekday = monthDays(lastMonth.getFullYear(), lastMonth.getMonth()).find((day) => !day.weekend);
+  const savedOn = isoDate(new Date(now.getFullYear(), now.getMonth() - 1, 15));
+  await mkdir(path.join(server.directory, "home", ".copilot-web"), { recursive: true });
+  await writeFile(
+    path.join(server.directory, "home", ".copilot-web", "quota-settings.json"),
+    JSON.stringify({ daysOff: [{ date: lastMonthWeekday?.date, amount: 1 }], savedOn })
+  );
+
+  const restarted = await startTestServer(t, { quotaCommand: "success", reuseDirectory: server.directory });
+  const response = await fetch(`${restarted.baseUrl}/api/quota`, { headers: restarted.headers });
+  const quota = await response.json() as QuotaResponse;
+  assert.deepEqual(quota.pace.daysOff, []);
+  assert.equal(quota.pace.offDays, 0);
+});
+
+test("rejects days off that are weekends, outside the current month, duplicated, or malformed", async (t) => {
+  const server = await startTestServer(t, { quotaCommand: "success" });
+  const now = new Date();
+  const days = monthDays(now.getFullYear(), now.getMonth());
+  const weekday = days.find((day) => !day.weekend)?.date;
+  const weekend = days.find((day) => day.weekend)?.date;
+  for (const daysOff of [
+    [{ date: weekend, amount: 1 }],
+    [{ date: weekday, amount: 1 }, { date: weekday, amount: 0.5 }],
+    [{ date: "2000-01-03", amount: 1 }],
+    [{ date: weekday, amount: 0.3 }],
+    ["not-a-date"],
+    "2026-12-14"
+  ]) {
+    const response = await fetch(`${server.baseUrl}/api/quota/settings`, {
+      method: "PUT",
+      headers: server.headers,
+      body: JSON.stringify({ daysOff })
+    });
+    assert.equal(response.status, 400, `${JSON.stringify(daysOff)} should be rejected`);
+  }
 });
 
 for (const quotaCommand of ["failure", "missing"] as const) {
@@ -8653,6 +8756,108 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
   }
 });
 
+test("saves days off picked on the Days off calendar and applies them to the quota budget", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { quotaCommand: "success" });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "12.06 / 300"`);
+  await evaluate(`
+    document.querySelector("#composer-more-button").click();
+    document.querySelector("#quota-config-open").click();
+  `);
+  await waitFor(`document.querySelector("#quota-config-dialog").open`);
+  assert.ok(await evaluate(`(() => {
+    const calendar = document.querySelector("#quota-calendar").getBoundingClientRect();
+    const save = document.querySelector("#quota-config-save").getBoundingClientRect();
+    return save.top - calendar.bottom >= 12;
+  })()`), "Days off buttons should not stick to the calendar");
+
+  const days = monthDays(new Date().getFullYear(), new Date().getMonth());
+  const weekdays = days.filter((day) => !day.weekend);
+  assert.equal(
+    await evaluate(`document.querySelectorAll("#quota-calendar button.quota-day").length`),
+    days.length
+  );
+  assert.equal(
+    await evaluate(`document.querySelectorAll("#quota-calendar button.quota-day:not(:disabled)").length`),
+    weekdays.length
+  );
+
+  const [fullDay, halfDay] = weekdays;
+  assert.ok(fullDay && halfDay);
+  await evaluate(`document.querySelector('#quota-calendar button[data-date="${fullDay.date}"]').click()`);
+  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "h" }))`);
+  await evaluate(`document.querySelector('#quota-calendar button[data-date="${halfDay.date}"]').click()`);
+  await evaluate(`document.dispatchEvent(new KeyboardEvent("keyup", { key: "h" }))`);
+  assert.equal(await evaluate(`document.querySelector("#quota-days-off-summary").textContent`), "1.5 days selected");
+  assert.equal(
+    await evaluate(`document.querySelector('#quota-calendar button[data-date="${halfDay.date}"]').classList.contains("quota-day-half")`),
+    true
+  );
+  await evaluate(`document.querySelector("#quota-config-form").requestSubmit()`);
+  await waitFor(`!document.querySelector("#quota-config-dialog").open`);
+  const dailyBudget = await evaluate(`new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(300 / ${weekdays.length - 1.5})`);
+  await waitFor(`[...document.querySelectorAll("#usage-quota-details-rows tr")].some((row) => row.children[0].textContent === "Today" && row.children[2].textContent === ${JSON.stringify(dailyBudget)})`);
+});
+
+test("shows the quota table only while the quota is hovered", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { quotaCommand: "success" });
+  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "12.06 / 300"`);
+  const display = `getComputedStyle(document.querySelector("#usage-quota-details")).display`;
+  assert.equal(await evaluate(display), "none");
+  const center = await evaluate(`(() => {
+    const rect = document.querySelector("#usage-quota-metric").getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`) as { x: number; y: number };
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", ...center }, sessionId);
+  await waitFor(`${display} === "block"`);
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }, sessionId);
+  await waitFor(`${display} === "none"`);
+});
+
+test("shows session and context details immediately on hover", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, nativeMessages: true, aicUsageEvents: 1 });
+  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const session = `document.querySelector('button.session-item[data-session-id="${server.sessionId}"]')`;
+  await waitFor(`Boolean(${session})`);
+  await evaluate(`${session}.click()`);
+  await waitFor(`!document.querySelector("#prompt-input").disabled`);
+  await evaluate(`
+    const input = document.querySelector("#prompt-input");
+    input.value = "usage details hover";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await server.waitForPrompt("usage details hover");
+  await waitFor(`document.querySelector("#usage-aic").textContent === "1 cr" && !document.querySelector("#usage-context-metric").hidden`);
+  const metrics = [
+    ["usage-aic-metric", "usage-aic-details", "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit."],
+    ["usage-context-metric", "usage-context-details", "Latest ACP-reported context usage: tokens used / total context-window size."]
+  ];
+  for (const [metric, details, text] of metrics) {
+    const display = `getComputedStyle(document.querySelector("#${details}")).display`;
+    assert.equal(await evaluate(display), "none");
+    assert.equal(await evaluate(`document.querySelector("#${details}").textContent`), text);
+    const center = await evaluate(`(() => {
+      const rect = document.querySelector("#${metric}").getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`) as { x: number; y: number };
+    await command("Input.dispatchMouseEvent", { type: "mouseMoved", ...center }, sessionId);
+    await waitFor(`${display} === "block"`);
+    await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }, sessionId);
+    await waitFor(`${display} === "none"`);
+  }
+});
+
 test("shows a focusable warning when the GitHub CLI cannot retrieve quota", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
@@ -8669,6 +8874,7 @@ test("shows a focusable warning when the GitHub CLI cannot retrieve quota", {
     "0"
   );
   assert.equal(await evaluate(`document.querySelector("#usage-quota-value").hidden`), true);
+  assert.equal(await evaluate(`document.querySelector("#usage-quota-details").hidden`), true);
 });
 
 test("refreshes quota after each AIC usage update", {
@@ -8688,6 +8894,16 @@ test("refreshes quota after each AIC usage update", {
   await evaluate(`${session}.click()`);
   await waitFor(`!document.querySelector("#prompt-input").disabled`);
   await waitFor(`document.querySelector("#usage-quota-value").textContent === "12.06 / 300"`);
+  assert.equal(await evaluate(`document.querySelector("#usage-quota-today").textContent`), "+0 today");
+  const details = await evaluate(`({
+    title: document.querySelector("#usage-quota-details-title").textContent,
+    rows: Array.from(document.querySelectorAll("#usage-quota-details-rows tr"), (row) => Array.from(row.children, (cell) => cell.textContent))
+  })`) as { title: string; rows: string[][] };
+  assert.equal(details.title, "Account quota · 4% used");
+  assert.deepEqual(details.rows.map((row) => row[0]), ["Overall", "Today", "To date"]);
+  assert.deepEqual(details.rows[0], ["Overall", "12.06", "300", "287.94"]);
+  assert.equal(details.rows[1]?.[1], "0");
+  assert.equal(details.rows[2]?.[1], "12.06");
   assert.equal((await server.githubCliRequests()).length, 1);
 
   await evaluate(`
@@ -8703,7 +8919,7 @@ test("refreshes quota after each AIC usage update", {
     "SESSION"
   );
   assert.equal(
-    await evaluate(`document.querySelector("#usage-aic-metric").title`),
+    await evaluate(`document.querySelector("#usage-aic-details").textContent`),
     "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit."
   );
   const deadline = Date.now() + 5_000;

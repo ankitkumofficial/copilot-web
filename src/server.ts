@@ -68,6 +68,16 @@ import {
 } from "./attachments.js";
 import { SerialTaskQueue } from "./persistence.js";
 import {
+  currentDaysOff,
+  DailyQuotaTracker,
+  loadQuotaSettings,
+  localDate,
+  monthlyPace,
+  parseDaysOff,
+  type QuotaSettings,
+  saveQuotaSettings
+} from "./quota.js";
+import {
   computeStatus,
   GitChangesError,
   isPreviewableInRepository,
@@ -133,7 +143,7 @@ const githubQuotaOutputLimitBytes = 16 * 1024;
 const githubQuotaUnavailableMessage =
   "GitHub CLI (gh) not available or not authenticated; quota could not be retrieved.";
 const githubQuotaJq =
-  "(.quota_snapshots.premium_models // .quota_snapshots.premium_interactions) as $q | {used: ($q.entitlement - $q.remaining), total: $q.entitlement}";
+  "(.quota_snapshots.premium_models // .quota_snapshots.premium_interactions) as $q | {used: ($q.entitlement - $q.remaining), total: $q.entitlement, resetDate: .quota_reset_date_utc}";
 const sdkSessionDeleteScript = `
 import { pathToFileURL } from "node:url";
 
@@ -225,6 +235,7 @@ interface SessionUsage {
 interface GitHubQuota {
   used: number;
   total: number;
+  resetDate: string | null;
 }
 
 type SessionTitleOverrides = Map<string, string>;
@@ -609,7 +620,10 @@ async function readGitHubQuota(command: string, cwd: string): Promise<GitHubQuot
   }
   return {
     used: parsed.used,
-    total: parsed.total
+    total: parsed.total,
+    resetDate: typeof parsed.resetDate === "string" && !Number.isNaN(Date.parse(parsed.resetDate))
+      ? parsed.resetDate
+      : null
   };
 }
 
@@ -1640,6 +1654,10 @@ async function main(): Promise<void> {
   const sessionActivityCache = await loadSessionActivity(sessionActivityPath);
   const sessionArchive = await loadSessionArchive(sessionArchivePath);
   const sessionBranches = await loadSessionBranches(sessionBranchesPath);
+  const dailyQuota = new DailyQuotaTracker(path.join(os.homedir(), ".copilot-web", "quota-daily.json"));
+  const quotaSettingsPath = path.join(os.homedir(), ".copilot-web", "quota-settings.json");
+  let quotaSettings: QuotaSettings | undefined = await loadQuotaSettings(quotaSettingsPath);
+  const quotaSettingsWrites = new SerialTaskQueue();
   const repositoryRecordsPath = path.join(os.homedir(), ".copilot-web", "repository-records.json");
   const repositoryRecords = await loadRepositoryRecords(repositoryRecordsPath);
   const attachmentStore = new AttachmentStore(
@@ -3112,7 +3130,36 @@ async function main(): Promise<void> {
         console.warn(`[quota] Unable to retrieve quota with gh: ${detail}`);
         throw new HttpError(503, githubQuotaUnavailableMessage);
       }
-      jsonResponse(response, 200, quota);
+      let today: { used: number; since: string | null } | undefined;
+      try {
+        const daily = await dailyQuota.observe(quota.used, quota.resetDate);
+        today = { used: daily.used, since: daily.since };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[quota] Unable to track daily quota usage: ${detail}`);
+      }
+      const now = new Date();
+      jsonResponse(response, 200, {
+        used: quota.used,
+        total: quota.total,
+        ...(today === undefined ? {} : { today }),
+        pace: monthlyPace(quota.total, now, currentDaysOff(quotaSettings, now))
+      });
+      return true;
+    }
+
+    if (request.method === "PUT" && requestUrl.pathname === "/api/quota/settings") {
+      const body = await readJsonBody(request);
+      const now = new Date();
+      const month = localDate(now).slice(0, 7);
+      const daysOff = parseDaysOff(body.daysOff);
+      if (daysOff === undefined || !daysOff.every((day) => day.date.startsWith(`${month}-`))) {
+        throw new HttpError(400, "Days off must be weekdays of the current month, each once, as 1 or 0.5 days", "invalid_days_off");
+      }
+      const settings: QuotaSettings = { daysOff, savedOn: localDate(now) };
+      await quotaSettingsWrites.enqueue(() => saveQuotaSettings(quotaSettingsPath, settings));
+      quotaSettings = settings;
+      jsonResponse(response, 200, { daysOff });
       return true;
     }
 

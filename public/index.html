@@ -186,15 +186,18 @@
                 <div id="usage-aic-metric" class="usage-metric" hidden>
                   <span class="usage-label">SESSION</span>
                   <span id="usage-aic" class="usage-value usage-aic"></span>
+                  <div id="usage-aic-details" class="usage-popover" aria-hidden="true"></div>
                 </div>
                 <div id="usage-context-metric" class="usage-metric" hidden>
                   <span class="usage-label">Context</span>
                   <span id="usage-context" class="usage-value"></span>
+                  <div id="usage-context-details" class="usage-popover" aria-hidden="true"></div>
                 </div>
                 <div id="usage-quota-metric" class="usage-metric">
                   <span class="usage-label">Quota</span>
                   <span class="usage-value quota-value">
                     <span id="usage-quota-value">Loading...</span>
+                    <span id="usage-quota-today" class="quota-today" hidden></span>
                     <span
                       id="usage-quota-warning"
                       class="quota-warning"
@@ -210,6 +213,20 @@
                       </svg>
                     </span>
                   </span>
+                  <div id="usage-quota-details" class="usage-popover quota-details" aria-hidden="true" hidden>
+                    <p id="usage-quota-details-title" class="quota-details-title"></p>
+                    <table class="quota-details-table">
+                      <thead>
+                        <tr>
+                          <th scope="col"></th>
+                          <th scope="col">Used</th>
+                          <th scope="col">Budget</th>
+                          <th scope="col">Left</th>
+                        </tr>
+                      </thead>
+                      <tbody id="usage-quota-details-rows"></tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
             </div>
@@ -259,7 +276,14 @@
                       <circle cx="15" cy="7" r="2"></circle>
                       <circle cx="9" cy="17" r="2"></circle>
                     </svg>
-                    <span>Voices…</span>
+                    <span>Voices</span>
+                  </button>
+                  <button id="quota-config-open" class="composer-more-item" type="button" aria-haspopup="dialog" title="Set the days you are off this month, used for the daily AIC pace">
+                    <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="3" y="5" width="18" height="16" rx="2"></rect>
+                      <path d="M3 10h18M8 3v4M16 3v4"></path>
+                    </svg>
+                    <span>Days off</span>
                   </button>
                   <button id="reconnect-tools" class="composer-more-item" type="button" aria-label="Reconnect tools" title="Reload MCP connections without rerunning your prompt" disabled>
                     <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -590,6 +614,22 @@
         <button id="voices-reset" class="secondary-button" type="button">Reset voices</button>
         <button id="voices-done" class="send-button" type="button">Done</button>
       </div>
+    </dialog>
+    <dialog id="quota-config-dialog" class="delete-dialog" aria-labelledby="quota-config-title" aria-describedby="quota-config-error">
+      <form id="quota-config-form" novalidate>
+        <h2 id="quota-config-title">Days off</h2>
+        <div class="quota-config-field">
+          <span id="quota-config-question">Which days are you off this month? Weekends can't be selected.</span>
+          <div id="quota-calendar" class="quota-calendar" role="group" aria-labelledby="quota-config-question"></div>
+          <p id="quota-days-off-summary" class="quota-days-off-summary" aria-live="polite"></p>
+          <p class="quota-days-off-summary">Hold H while clicking a weekday to mark a half day.</p>
+        </div>
+        <p id="quota-config-error" class="quota-config-error" role="alert" hidden></p>
+        <div class="delete-dialog-actions quota-config-actions">
+          <button id="quota-config-cancel" class="secondary-button" type="button">Cancel</button>
+          <button id="quota-config-save" class="send-button" type="submit">Save</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="image-preview-dialog" class="image-preview-dialog" aria-label="File preview">
       <form method="dialog" class="image-preview-content">

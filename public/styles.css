@@ -2596,6 +2596,7 @@ button:disabled {
 .usage-metric {
   display: grid;
   gap: 1px;
+  position: relative;
 }
 
 .usage-metric[hidden] {
@@ -2629,6 +2630,15 @@ button:disabled {
   gap: 4px;
 }
 
+.quota-today {
+  color: var(--muted);
+  font-size: 0.62rem;
+}
+
+.quota-today[hidden] {
+  display: none;
+}
+
 .quota-warning {
   display: inline-grid;
   width: 14px;
@@ -2656,6 +2666,66 @@ button:disabled {
   stroke-linecap: round;
   stroke-linejoin: round;
   stroke-width: 2;
+}
+
+.usage-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  display: none;
+  width: max-content;
+  max-width: 240px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.usage-metric:hover > .usage-popover:not([hidden]) {
+  display: block;
+}
+
+.quota-details {
+  left: auto;
+  right: 0;
+  white-space: nowrap;
+}
+
+.quota-details-title {
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.quota-details-table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-details th,
+.quota-details td {
+  padding: 3px 0 3px 18px;
+  font-weight: 400;
+  text-align: right;
+}
+
+.quota-details th:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.quota-details thead th {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
 }
 
 .composer-actions {
@@ -3262,6 +3332,73 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.quota-config-field {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.quota-calendar {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.quota-calendar-heading {
+  color: var(--muted);
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.quota-day {
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-day[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.quota-day-half[aria-pressed="true"] {
+  background: linear-gradient(135deg, var(--accent) 50%, var(--surface) 50%);
+}
+
+.quota-day:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.delete-dialog .quota-days-off-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.delete-dialog .quota-config-error {
+  margin: 10px 0 0;
+  color: var(--danger);
+  font-size: 0.8rem;
+}
+
+.delete-dialog .quota-config-error[hidden] {
+  display: none;
+}
+
+.delete-dialog .quota-config-actions {
+  margin-top: 18px;
 }
 
 .voices-dialog {

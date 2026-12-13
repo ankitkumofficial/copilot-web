@@ -705,7 +705,9 @@ const state = {
   quota: {
     status: "loading",
     used: null,
-    total: null
+    total: null,
+    today: null,
+    pace: null
   },
   selectedContext: readContextPreference(),
   deletingSessionIds: new Set(),
@@ -833,9 +835,15 @@ const elements = {
   usageAic: document.querySelector("#usage-aic"),
   usageContextMetric: document.querySelector("#usage-context-metric"),
   usageContext: document.querySelector("#usage-context"),
+  usageAicDetails: document.querySelector("#usage-aic-details"),
+  usageContextDetails: document.querySelector("#usage-context-details"),
   usageQuotaMetric: document.querySelector("#usage-quota-metric"),
   usageQuotaValue: document.querySelector("#usage-quota-value"),
+  usageQuotaToday: document.querySelector("#usage-quota-today"),
   usageQuotaWarning: document.querySelector("#usage-quota-warning"),
+  usageQuotaDetails: document.querySelector("#usage-quota-details"),
+  usageQuotaDetailsTitle: document.querySelector("#usage-quota-details-title"),
+  usageQuotaDetailsRows: document.querySelector("#usage-quota-details-rows"),
   messages: document.querySelector("#messages"),
   scrollToBottom: document.querySelector("#scroll-to-bottom"),
   selectionActions: document.querySelector("#selection-actions"),
@@ -858,6 +866,14 @@ const elements = {
   keepAwakeStatus: document.querySelector("#keep-awake-status"),
   voicesOpen: document.querySelector("#voices-open"),
   voicesDialog: document.querySelector("#voices-dialog"),
+  quotaConfigOpen: document.querySelector("#quota-config-open"),
+  quotaConfigDialog: document.querySelector("#quota-config-dialog"),
+  quotaConfigForm: document.querySelector("#quota-config-form"),
+  quotaCalendar: document.querySelector("#quota-calendar"),
+  quotaDaysOffSummary: document.querySelector("#quota-days-off-summary"),
+  quotaConfigError: document.querySelector("#quota-config-error"),
+  quotaConfigCancel: document.querySelector("#quota-config-cancel"),
+  quotaConfigSave: document.querySelector("#quota-config-save"),
   voicesCloudToggle: document.querySelector("#voices-cloud-toggle"),
   voicesCloudEnabled: document.querySelector("#voices-cloud-enabled"),
   voicesTabs: document.querySelector("#voices-tabs"),
@@ -2705,25 +2721,184 @@ const quotaNumberFormatter = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 2
 });
 
+const quotaCompactFormatter = new Intl.NumberFormat(undefined, {
+  notation: "compact",
+  maximumFractionDigits: 2
+});
+
+const quotaPercentFormatter = new Intl.NumberFormat(undefined, {
+  style: "percent",
+  maximumFractionDigits: 1
+});
+
 function formatContextTokens(tokens) {
   return contextTokenFormatter.format(tokens);
 }
 
+function renderQuotaDetails(quota) {
+  const { used, total, pace } = quota;
+  const rows = [["Overall", used, total]];
+  if (pace && quota.today) {
+    rows.push(["Today", quota.today.used, pace.dailyBudget]);
+  }
+  if (pace) {
+    rows.push(["To date", used, pace.limitToDate]);
+  }
+  elements.usageQuotaDetailsTitle.textContent = `Account quota${
+    total > 0 ? ` · ${quotaPercentFormatter.format(used / total)} used` : ""
+  }`;
+  elements.usageQuotaDetailsRows.replaceChildren(...rows.map(([label, spent, budget]) => {
+    const row = document.createElement("tr");
+    const header = document.createElement("th");
+    header.scope = "row";
+    header.textContent = label;
+    const cells = [spent, budget, budget - spent].map((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = quotaNumberFormatter.format(value);
+      return cell;
+    });
+    row.replaceChildren(header, ...cells);
+    return row;
+  }));
+}
+
 function renderQuota() {
   const quota = state.quota;
+  const available = quota.status === "available";
   elements.usageQuotaMetric.hidden = false;
+  elements.usageQuotaDetails.hidden = !available;
+  if (available) {
+    renderQuotaDetails(quota);
+  }
   elements.usageQuotaWarning.hidden = quota.status !== "unavailable";
   elements.usageQuotaWarning.title = quotaUnavailableMessage;
   elements.usageQuotaWarning.setAttribute("aria-label", quotaUnavailableMessage);
   elements.usageQuotaValue.hidden = quota.status === "unavailable";
-  elements.usageQuotaValue.title = quota.status === "available"
-    ? "Account-level quota usage: used / total."
-    : "";
-  elements.usageQuotaValue.textContent = quota.status === "available"
-    ? `${quotaNumberFormatter.format(quota.used)} / ${quotaNumberFormatter.format(quota.total)}`
+  elements.usageQuotaValue.textContent = available
+    ? `${quotaCompactFormatter.format(quota.used)} / ${quotaCompactFormatter.format(quota.total)}`
     : quota.status === "loading"
       ? "Loading..."
       : "";
+  elements.usageQuotaToday.hidden = !(available && quota.today);
+  elements.usageQuotaToday.textContent = available && quota.today
+    ? `+${quotaCompactFormatter.format(quota.today.used)} today`
+    : "";
+}
+
+function parseQuotaPace(value) {
+  const numericFields = ["offDays", "workingDays", "workingDay", "dailyBudget", "limitToDate"];
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !numericFields.every((field) => typeof value[field] === "number" && Number.isFinite(value[field])) ||
+    !Array.isArray(value.daysOff) ||
+    !value.daysOff.every((day) => typeof day?.date === "string" && (day.amount === 1 || day.amount === 0.5))
+  ) {
+    return null;
+  }
+  return {
+    ...Object.fromEntries(numericFields.map((field) => [field, value[field]])),
+    daysOff: value.daysOff.map((day) => ({ date: day.date, amount: day.amount }))
+  };
+}
+
+function parseQuotaToday(value) {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    typeof value.used !== "number" ||
+    !Number.isFinite(value.used) ||
+    value.used < 0 ||
+    (value.since !== null && (typeof value.since !== "string" || Number.isNaN(Date.parse(value.since))))
+  ) {
+    return null;
+  }
+  return { used: value.used, since: value.since };
+}
+
+const quotaWeekdayLabels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function selectedQuotaDaysOff() {
+  return [...elements.quotaCalendar.querySelectorAll('button[aria-pressed="true"]')]
+    .map((button) => ({ date: button.dataset.date, amount: Number(button.dataset.amount) }));
+}
+
+function renderQuotaDaysOffSummary() {
+  const total = selectedQuotaDaysOff().reduce((sum, day) => sum + day.amount, 0);
+  elements.quotaDaysOffSummary.textContent = `${total} ${total === 1 ? "day" : "days"} selected`;
+}
+
+// Holding H while clicking a weekday marks it as a half day.
+let quotaHalfDayKeyHeld = false;
+document.addEventListener("keydown", (event) => {
+  if (event.key.toLowerCase() === "h") {
+    quotaHalfDayKeyHeld = true;
+  }
+});
+document.addEventListener("keyup", (event) => {
+  if (event.key.toLowerCase() === "h") {
+    quotaHalfDayKeyHeld = false;
+  }
+});
+window.addEventListener("blur", () => {
+  quotaHalfDayKeyHeld = false;
+});
+
+// Weekends are shown but disabled, so only weekdays of the current month can be picked.
+function renderQuotaCalendar(daysOff) {
+  const now = new Date();
+  const year = now.getFullYear();
+  const monthIndex = now.getMonth();
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const selected = new Map(daysOff.map((day) => [day.date, day.amount]));
+  const cells = quotaWeekdayLabels.map((label) => {
+    const heading = document.createElement("span");
+    heading.className = "quota-calendar-heading";
+    heading.textContent = label;
+    return heading;
+  });
+  // Weeks start on Monday, so the 1st is offset by its position in that week.
+  const leadingBlanks = (new Date(year, monthIndex, 1).getDay() + 6) % 7;
+  for (let index = 0; index < leadingBlanks; index += 1) {
+    cells.push(document.createElement("span"));
+  }
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const weekday = new Date(year, monthIndex, day).getDay();
+    const isoDate = `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    const weekend = weekday === 0 || weekday === 6;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "quota-day";
+    button.dataset.date = isoDate;
+    button.textContent = String(day);
+    button.disabled = weekend;
+    const amount = selected.get(isoDate);
+    button.setAttribute("aria-pressed", String(!weekend && amount !== undefined));
+    if (!weekend && amount !== undefined) {
+      button.dataset.amount = String(amount);
+      button.classList.toggle("quota-day-half", amount === 0.5);
+    }
+    cells.push(button);
+  }
+  elements.quotaCalendar.replaceChildren(...cells);
+  renderQuotaDaysOffSummary();
+}
+
+async function saveQuotaConfig() {
+  elements.quotaConfigSave.disabled = true;
+  try {
+    await api("/api/quota/settings", {
+      method: "PUT",
+      body: JSON.stringify({ daysOff: selectedQuotaDaysOff() })
+    });
+    elements.quotaConfigDialog.close();
+    await refreshQuota();
+  } catch (error) {
+    elements.quotaConfigError.textContent = error.message || "Days off could not be saved.";
+    elements.quotaConfigError.hidden = false;
+  } finally {
+    elements.quotaConfigSave.disabled = false;
+  }
 }
 
 async function refreshQuota() {
@@ -2746,7 +2921,9 @@ async function refreshQuota() {
     state.quota = {
       status: "available",
       used: result.used,
-      total: result.total
+      total: result.total,
+      today: parseQuotaToday(result.today),
+      pace: parseQuotaPace(result.pace)
     };
   } catch {
     if (requestId !== quotaRequestId) {
@@ -2755,7 +2932,9 @@ async function refreshQuota() {
     state.quota = {
       status: "unavailable",
       used: null,
-      total: null
+      total: null,
+      today: null,
+      pace: null
     };
   }
   renderUsage();
@@ -2784,10 +2963,10 @@ function renderUsage(conversation = activeConversation()) {
   elements.usageAicMetric.hidden = !hasAicUsage;
   elements.usageContextMetric.hidden = !hasContextUsage;
   elements.usageSummary.hidden = false;
-  elements.usageAicMetric.title = Number.isFinite(sessionAicNano)
-    ? branchUsageTitle(inheritedAicNano, sessionAicNano, aicLimit)
+  elements.usageAicDetails.textContent = Number.isFinite(sessionAicNano)
+    ? branchUsageDetails(inheritedAicNano, sessionAicNano, aicLimit)
     : "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
-  elements.usageContextMetric.title =
+  elements.usageContextDetails.textContent =
     "Latest ACP-reported context usage: tokens used / total context-window size.";
   renderQuota();
   if (hasAicUsage) {
@@ -2801,7 +2980,7 @@ function renderUsage(conversation = activeConversation()) {
   }
 }
 
-function branchUsageTitle(inheritedNano, sessionNano, limitNano) {
+function branchUsageDetails(inheritedNano, sessionNano, limitNano) {
   const parts = ["Credits used in this branch since it was created."];
   if (Number.isFinite(inheritedNano) && inheritedNano > 0) {
     parts.push(`Excludes ${formatAic(inheritedNano)} cr of history from the conversation it branched from.`);
@@ -10932,6 +11111,31 @@ elements.keepAwake.addEventListener("click", () => {
 elements.voicesOpen.addEventListener("click", () => {
   renderCloudVoicesDialog();
   elements.voicesDialog.showModal();
+});
+elements.quotaConfigOpen.addEventListener("click", () => {
+  renderQuotaCalendar(state.quota.pace?.daysOff ?? []);
+  elements.quotaConfigError.hidden = true;
+  elements.quotaConfigDialog.showModal();
+});
+elements.quotaCalendar.addEventListener("click", (event) => {
+  const day = event.target.closest("button[data-date]");
+  if (!day || day.disabled) {
+    return;
+  }
+  const amount = quotaHalfDayKeyHeld ? 0.5 : 1;
+  // The same amount clicked again clears the day; the other amount switches it.
+  const clearing = day.getAttribute("aria-pressed") === "true" && Number(day.dataset.amount) === amount;
+  day.setAttribute("aria-pressed", String(!clearing));
+  day.dataset.amount = String(amount);
+  day.classList.toggle("quota-day-half", !clearing && amount === 0.5);
+  renderQuotaDaysOffSummary();
+});
+elements.quotaConfigCancel.addEventListener("click", () => {
+  elements.quotaConfigDialog.close();
+});
+elements.quotaConfigForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void saveQuotaConfig();
 });
 elements.voicesCloudEnabled.addEventListener("change", () => {
   // Stopping first also aborts a request already sent to Google.
