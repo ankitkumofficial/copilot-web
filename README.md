@@ -315,7 +315,8 @@ remote service.
   says a repository decision is pending. Use or Dismiss clears it. The
   transcript shows only your text, hiding the
   working-directory note. The panel refreshes after Copilot tool activity and prompt
-  completion, on window focus, and on demand (`R`). Inside the panel, `↑`/`↓` and
+  completion, on window focus, when you select a tab, and on demand (`R`).
+  Inside the panel, `↑`/`↓` and
   `Enter` select and open files, `N`/`P` move between hunks, `W` toggles wrapping,
   `⌘J` resets the highlighted file or the file open in the diff (with the same
   confirmation as its **Reset** button), and `Escape` returns to the list or closes

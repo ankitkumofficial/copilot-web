@@ -6793,13 +6793,13 @@ test("files tab lists the repository as a tree, opens folders from the keyboard,
   await evaluate(`document.querySelector(".image-preview-close").click()`);
   await waitFor(`document.querySelector("#image-preview-dialog").open === false`);
 
-  // A click opens a file too, and R reloads the tree so files created since it was listed appear.
+  // A click opens a file too, and selecting Files reloads its tree.
   await evaluate(`document.querySelector('#files-tree [data-key="file:README.md"] > .files-row').click()`);
   await waitFor(`document.querySelector("#file-preview-title").textContent === "README.md"`);
   await evaluate(`document.querySelector(".image-preview-close").click()`);
   await waitFor(`document.querySelector("#image-preview-dialog").open === false`);
   await writeFile(path.join(repo, "src", "fresh.ts"), "export {};\n");
-  await key("r");
+  await evaluate(`document.querySelector("#repository-tab-files").click()`);
   await waitFor(`Boolean(document.querySelector('#files-tree [data-key="file:src/fresh.ts"]'))`);
 
   // Long listings scroll inside the tree, so the tree's last item can be reached from the panel.
@@ -14994,9 +14994,21 @@ test("current changes lists only the files this conversation edited, while all c
   // The toolbar badge still counts the whole repository.
   assert.equal(await evaluate(`document.querySelector("#changes-badge").textContent`), "2");
 
+  await writeFile(path.join(repo, "edited.txt"), "e\n");
+  await evaluate(`document.querySelector("#repository-tab-current-changes").click()`);
+  await waitFor(`${rowKeys}.length === 0`);
+
+  await evaluate(`document.querySelector("#repository-tab-changes").click()`);
+  await waitFor(`${rowKeys}.length === 1`);
+  assert.deepEqual(await evaluate(rowKeys), ["unstaged:other.txt"]);
+
+  // Selecting Files refreshes the changes too, so the toolbar badge counts the new file.
+  await writeFile(path.join(repo, "fresh.txt"), "fresh\n");
+  await evaluate(`document.querySelector("#repository-tab-files").click()`);
+  await waitFor(`document.querySelector("#changes-badge").textContent === "2"`);
   await evaluate(`document.querySelector("#repository-tab-changes").click()`);
   await waitFor(`${rowKeys}.length === 2`);
-  assert.deepEqual(await evaluate(rowKeys), ["unstaged:edited.txt", "unstaged:other.txt"]);
+  assert.equal(await evaluate(`Boolean(document.querySelector('[data-key="unstaged:fresh.txt"]'))`), true);
   assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
 });
 

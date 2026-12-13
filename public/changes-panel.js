@@ -425,11 +425,12 @@ export function initChangesPanel({
     }
   }
 
-  function setTab(tab) {
+  function setTab(tab, refreshOnSelect = false) {
     if (tab === "terminal" && !s.terminalEnabled) {
       return;
     }
-    if (s.tab !== tab) {
+    const changed = s.tab !== tab;
+    if (changed) {
       s.tab = tab;
       if (isChangesTab(tab)) {
         // Each changes view lists different files, so an open diff and its highlight belong to the view they were opened in.
@@ -440,9 +441,16 @@ export function initChangesPanel({
         s.changesTab = tab;
       }
       render();
-      if (isChangesTab(tab) && s.open && !statusIsCurrent()) {
-        refreshStatusAndRender();
+    }
+    if (refreshOnSelect && s.open) {
+      // Showing the Files tab already reloads its tree, so only the changes need a refresh there.
+      if (tab === "files" && changed) {
+        void refreshAll();
+      } else {
+        void refreshViews();
       }
+    } else if (changed && isChangesTab(tab) && s.open && !statusIsCurrent()) {
+      refreshStatusAndRender();
     }
     applyTabs();
     syncTerminal();
@@ -490,9 +498,9 @@ export function initChangesPanel({
     void terminal.openRepository(s.repository);
   }
 
-  el.tabFiles.addEventListener("click", () => setTab("files"));
-  el.tabChanges.addEventListener("click", () => setTab("all"));
-  el.tabCurrentChanges.addEventListener("click", () => setTab("current"));
+  el.tabFiles.addEventListener("click", () => setTab("files", true));
+  el.tabChanges.addEventListener("click", () => setTab("all", true));
+  el.tabCurrentChanges.addEventListener("click", () => setTab("current", true));
   el.tabTerminal.addEventListener("click", () => setTab("terminal"));
   el.tabsRow.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") {
@@ -503,7 +511,7 @@ export function initChangesPanel({
     const buttons = { files: el.tabFiles, all: el.tabChanges, current: el.tabCurrentChanges, terminal: el.tabTerminal };
     const step = event.key === "ArrowRight" ? 1 : -1;
     const tab = tabs[(Math.max(tabs.indexOf(s.tab), 0) + step + tabs.length) % tabs.length];
-    setTab(tab);
+    setTab(tab, tab !== "terminal");
     buttons[tab].focus();
   });
 
