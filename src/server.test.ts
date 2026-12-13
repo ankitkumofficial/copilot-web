@@ -730,7 +730,7 @@ input.on("line", (line) => {
         session.messages.push(request.params.prompt[0].text);
         fs.writeFileSync(sessionFile(session.sessionId), JSON.stringify(session));
         update(session.sessionId, {
-          sessionUpdate: "usage_update", used: 100,
+          sessionUpdate: "usage_update", used: Number(process.env.TEST_CONTEXT_TOKENS_USED ?? 100),
           size: session.context === "long_context"
             ? (session.model === "claude-opus-5.5" ? 968000 : 872000)
             : (session.model === "claude-opus-5.5" ? 200000 : 272000)
@@ -1075,6 +1075,7 @@ async function startTestServer(t: TestContext, options: {
   reloadDelayMs?: number;
   historyText?: string;
   context?: "default" | "long_context";
+  contextTokensUsed?: number;
   allowAll?: boolean;
   webUser?: string;
   googleCredentials?: boolean;
@@ -1181,6 +1182,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_LOAD_RESUME_NOTIFICATIONS: String(options.loadResumeNotifications ?? false),
       TEST_FAIL_RECOVERY_LOADS: String(options.failRecoveryLoads ?? false),
       TEST_PROFILE_SESSIONS: String(options.profileSessions ?? false),
+      TEST_CONTEXT_TOKENS_USED: options.contextTokensUsed?.toString(),
       TEST_NATIVE_MESSAGES: String(options.nativeMessages ?? false),
       TEST_EXISTING_SESSION: String(options.existingSession ?? false),
       TEST_NATIVE_REPLAY: String(options.nativeReplay ?? false),
@@ -1216,12 +1218,15 @@ async function startTestServer(t: TestContext, options: {
     output += chunk;
   });
 
-  registerResourceCleanup(t, async () => {
+  const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
       child.kill("SIGTERM");
       await closed;
     }
+  };
+  registerResourceCleanup(t, async () => {
+    await stop();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -1258,6 +1263,7 @@ async function startTestServer(t: TestContext, options: {
     headers,
     directory,
     projectsDirectory: projects,
+    stop,
     exited: new Promise<void>((resolve) => child.once("exit", () => resolve())),
     sessionId,
     createSession,
@@ -2173,6 +2179,52 @@ test("refuses to archive a conversation while it processes a prompt", async (t) 
   assert.equal(response.status, 409);
   assert.equal(await server.metadata("session-archive.json").catch(() => undefined), undefined);
   assert.equal((await working).status, 200);
+});
+
+test("persists a paused turn across server restart and requires an explicit resume", async (t) => {
+  const options = { profileSessions: true, nativeMessages: true };
+  const server = await startTestServer(t, { ...options, nativeHistory: {} });
+  const sessionId = server.sessionId;
+  const status = async (target: typeof server): Promise<JsonObject> => {
+    const response = await fetch(`${target.baseUrl}/api/sessions/${sessionId}/status`, { headers: target.headers });
+    assert.equal(response.status, 200);
+    const result: unknown = await response.json();
+    assert.ok(isRecord(result));
+    return result;
+  };
+  await server.pausePromptCompletion(true);
+  const working = server.post("messages", { text: "Work that survives pausing" });
+  await server.waitForPrompt("Work that survives pausing");
+  const { promptId } = await status(server);
+  assert.equal(typeof promptId, "string");
+  const stale = await server.post("pause", { promptId: "obsolete-prompt" });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json() as JsonObject).error, "There is no matching Copilot prompt available to pause");
+  const pause = await server.post("pause", { promptId });
+  assert.equal(pause.status, 202);
+  assert.equal((await pause.json() as JsonObject).paused, true);
+  assert.deepEqual(await (await working).json(), { stopReason: "paused" });
+  const paused: unknown = await server.metadata("session-pauses.json");
+  assert.ok(isRecord(paused) && typeof paused[sessionId] === "string");
+  await server.pausePromptCompletion(false);
+  await server.stop();
+
+  const restarted = await startTestServer(t, { ...options, existingSession: true, reuseDirectory: server.directory });
+  const reopened = await status(restarted);
+  assert.equal(reopened.paused, true);
+  assert.equal(reopened.busy, false);
+  const blocked = await restarted.post("messages", { text: "Do not run while paused" }, sessionId);
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json() as JsonObject).code, "session_paused");
+  const resume = await restarted.post("resume", {}, sessionId);
+  assert.equal(resume.status, 200);
+  assert.deepEqual(await resume.json(), { stopReason: "end_turn" });
+  assert.deepEqual(await restarted.metadata("session-pauses.json"), {});
+  const prompts = (await restarted.requests()).filter((request) => request.method === "session/prompt");
+  assert.deepEqual(prompts.map((prompt) => prompt.text), [
+    "Work that survives pausing",
+    "I paused the previous task. Please resume it from where you left off. Check what already completed before repeating any actions."
+  ]);
 });
 
 test("cancels a capped prompt at its reported credit limit and blocks further prompts after restart", async (t) => {
@@ -4424,6 +4476,18 @@ test("branches selected user text even before there is a Copilot reply", {
   assert.equal(await evaluate(`document.querySelectorAll("#messages .message.assistant").length`), 0);
 });
 
+async function pressBrowserKey(
+  command: Awaited<ReturnType<typeof startTestBrowser>>["command"],
+  sessionId: string,
+  key: "Enter" | "Escape"
+): Promise<void> {
+  const windowsVirtualKeyCode = key === "Enter" ? 13 : 27;
+  await command("Input.dispatchKeyEvent", {
+    type: "keyDown", key, code: key, windowsVirtualKeyCode, ...(key === "Enter" ? { text: "\r" } : {})
+  }, sessionId);
+  await command("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode }, sessionId);
+}
+
 // Browser tests in each block run concurrently; every test starts its own server, Chrome profile, and temp directories.
 describe("browser UI flows 1", { concurrency: 4 }, () => {
 test("shows the chosen agent's argument hint without sending it as part of the prompt", {
@@ -4597,19 +4661,6 @@ test("deletes conversations in the background while navigating and sending new p
   }
   assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
 });
-
-// Sends one key press to the focused element of a test browser.
-async function pressBrowserKey(
-  command: Awaited<ReturnType<typeof startTestBrowser>>["command"],
-  sessionId: string,
-  key: "Enter" | "Escape"
-): Promise<void> {
-  const windowsVirtualKeyCode = key === "Enter" ? 13 : 27;
-  await command("Input.dispatchKeyEvent", {
-    type: "keyDown", key, code: key, windowsVirtualKeyCode, ...(key === "Enter" ? { text: "\r" } : {})
-  }, sessionId);
-  await command("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode }, sessionId);
-}
 
 test("stops copilot-web through cpw from the sidebar when Enter confirms and shows it as stopped", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
@@ -9004,7 +9055,7 @@ test("maps queued prompts to native messages and leaves cancelled replies untime
   );
 });
 
-test("sizes composer selectors to their labels and wraps usage without overlap", {
+test("keeps the compact composer controls aligned across viewport widths", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
@@ -9018,34 +9069,23 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
   await waitFor(`
     !document.querySelector('#reconnect-tools').disabled &&
     !document.querySelector('#model-select').disabled &&
-    [...document.querySelector('#model-select').options].some((option) => option.text === 'Claude Sonnet 5.5')
+    document.querySelector('#usage-quota-value').textContent === '4%'
   `);
-  await evaluate(`
-    document.querySelector('#usage-summary').hidden = false;
-    document.querySelector('#usage-aic-metric').hidden = false;
-    document.querySelector('#usage-context-metric').hidden = false;
-  `);
-  const labelsFit = `[...document.querySelectorAll('.composer-model-controls > .composer-setting select')].every((select) => {
-    const width = select.getBoundingClientRect().width;
-    return [...select.options].every((option) => {
-      const probe = select.cloneNode(false);
-      probe.removeAttribute('id');
-      probe.append(new Option(option.text));
-      probe.style.cssText = 'position:absolute;visibility:hidden;width:auto;min-width:0;max-width:none';
-      select.parentElement.append(probe);
-      const needed = probe.getBoundingClientRect().width;
-      probe.remove();
-      return width + 0.5 >= needed;
-    });
-  })`;
+  assert.equal(
+    await evaluate(`document.querySelector('#model-current').textContent`),
+    await evaluate(`document.querySelector('#model-select').selectedOptions[0].textContent`)
+  );
+  assert.equal(await evaluate(`document.querySelectorAll('.composer-settings > button').length`), 3);
+  await evaluate(`document.querySelector('#session-usage-value').textContent = '144.04 / 1,000 cr'`);
   const noOverlap = `(() => {
     const footer = document.querySelector('.composer-footer').getBoundingClientRect();
+    const credits = document.querySelector('#session-usage-value');
     const boxes = [
-      ...document.querySelectorAll('.composer-model-controls > .composer-setting'),
-      document.querySelector('#usage-summary'),
+      ...document.querySelectorAll('.composer-settings > button'),
       document.querySelector('.composer-actions')
     ].map((element) => element.getBoundingClientRect());
-    return Math.abs(boxes.at(-1).right - footer.right) < 1 && boxes.every((box) => (
+    return credits.clientWidth > 0 && credits.scrollWidth <= credits.clientWidth &&
+      Math.abs(boxes.at(-1).right - footer.right) < 1 && boxes.every((box) => (
       box.left >= footer.left - 1 && box.right <= footer.right + 1 &&
       box.top >= footer.top - 1 && box.bottom <= footer.bottom + 1
     )) && boxes.every((box, index) => boxes.slice(index + 1).every((other) => !(
@@ -9053,35 +9093,6 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
       box.top < other.bottom - 1 && box.bottom > other.top + 1
     )));
   })()`;
-  await command("Emulation.setDeviceMetricsOverride", {
-    width: 1360, height: 900, deviceScaleFactor: 1, mobile: false
-  }, sessionId);
-  for (const [aic, context] of [
-    ["0.13 cr", "36.8K / 872K"],
-    ["144.04 cr", "153.5K / 968K"]
-  ]) {
-    await evaluate(`
-      document.querySelector('#usage-aic').textContent = ${JSON.stringify(aic)};
-      document.querySelector('#usage-context').textContent = ${JSON.stringify(context)};
-    `);
-    assert.equal(await evaluate(`(() => {
-      const usage = document.querySelector('#usage-summary').getBoundingClientRect();
-      const settings = [...document.querySelectorAll('.composer-model-controls > .composer-setting')]
-        .map((element) => element.getBoundingClientRect());
-      const settingsBottom = Math.max(...settings.map((box) => box.bottom));
-      const staysInline = settings.every((box) => Math.abs(box.bottom - usage.bottom) < 1) &&
-        usage.left >= settings[2].right;
-      return staysInline || usage.top >= settingsBottom - 1;
-    })()`), true, `Usage should stay inline or wrap below selectors with ${aic} and ${context}`);
-    assert.equal(await evaluate(labelsFit), true, `Selector labels should fit with ${aic} and ${context}`);
-    assert.equal(await evaluate(noOverlap), true);
-  }
-  assert.equal(await evaluate(`(() => {
-    const labels = [...document.querySelectorAll(
-      '#usage-summary .usage-metric:not([hidden]) .usage-label'
-    )].map((label) => label.getBoundingClientRect().top);
-    return labels.every((top) => Math.abs(top - labels[0]) < 1);
-  })()`), true, "Usage metric labels should align vertically");
   assert.equal(await evaluate(`
     (() => {
       const message = document.createElement("div");
@@ -9092,38 +9103,80 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
       return getComputedStyle(document.querySelector(".composer")).maxWidth === messageWidth;
     })()
   `), true, "Composer and conversation history should share a maximum width");
-  for (const width of [1200, 1000, 801, 768, 390, 320]) {
+  for (const width of [1360, 1000, 801, 768, 390, 320]) {
     await command("Emulation.setDeviceMetricsOverride", {
       width, height: 900, deviceScaleFactor: 1, mobile: false
     }, sessionId);
-    assert.equal(await evaluate(labelsFit), true, `Selector labels should fit at ${width}px`);
     assert.equal(await evaluate(noOverlap), true, `Composer should not overflow or overlap at ${width}px`);
   }
   for (const width of [320, 1360]) {
     await command("Emulation.setDeviceMetricsOverride", {
       width, height: 900, deviceScaleFactor: 1, mobile: false
     }, sessionId);
-    await evaluate(`document.querySelector('#model-options-button').click()`);
-    await waitFor(`(() => {
-      const options = document.querySelector('#model-options');
-      const bounds = options.getBoundingClientRect();
-      const trigger = document.querySelector('#model-options-button').getBoundingClientRect();
-      const expectedLeft = Math.min(trigger.left, innerWidth - bounds.width - 8);
-      return options.matches(':popover-open') && document.activeElement.id === 'context-select' &&
-        Math.abs(bounds.bottom - (trigger.top - 6)) < 1 &&
-        Math.abs(bounds.left - expectedLeft) < 1 && bounds.top >= 0;
-    })()`, 3_000);
-    assert.equal(await evaluate(`(() => {
-      const model = document.querySelector('#model-select');
-      const modelStyle = getComputedStyle(model);
-      return [...document.querySelectorAll('#model-options select')].every((select) => {
-        const style = getComputedStyle(select);
-        return select.offsetHeight === model.offsetHeight &&
-          style.appearance === modelStyle.appearance && style.fontSize === modelStyle.fontSize;
-      });
-    })()`), true, "Model options should use the same compact dropdown styling as the model picker");
-    await evaluate(`document.querySelector('#model-options').hidePopover()`);
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('#model-options-summary')).display === 'none'`), width === 320);
+    for (const [button, panel, focused] of [
+      ["model-options-button", "model-options", "model-select"],
+      ["session-usage-button", "session-usage-details", "session-usage-details"],
+      ["usage-button", "usage-summary", "usage-summary"]
+    ]) {
+      await evaluate(`document.querySelector('#${button}').click()`);
+      await waitFor(`(() => {
+        const popover = document.querySelector('#${panel}');
+        const bounds = popover.getBoundingClientRect();
+        const trigger = document.querySelector('#${button}').getBoundingClientRect();
+        const expectedLeft = Math.min(trigger.left, innerWidth - bounds.width - 8);
+        return popover.matches(':popover-open') && document.activeElement.id === '${focused}' &&
+          Math.abs(bounds.bottom - (trigger.top - 6)) < 1 &&
+          Math.abs(bounds.left - expectedLeft) < 1 && bounds.top >= 0;
+      })()`, 3_000);
+      await evaluate(`document.querySelector('#${panel}').hidePopover()`);
+    }
   }
+});
+
+test("pauses a running prompt, shows Resume after reopening, and keeps Cancel separate", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 30_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, nativeMessages: true, nativeHistory: {} });
+  const sessionId = server.sessionId;
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const row = `document.querySelector('.session-item[data-session-id="${sessionId}"]')`;
+  const pause = `document.querySelector("#pause-prompt")`;
+  const cancel = `document.querySelector("#cancel-prompt")`;
+  const send = (text: string) => `
+    document.querySelector("#prompt-input").value = ${JSON.stringify(text)};
+    document.querySelector("#composer").requestSubmit();
+  `;
+  await waitFor(`Boolean(${row})`);
+  await evaluate(`${row}.click()`);
+  await waitFor(`document.querySelector("#model-select")?.disabled === false`);
+  assert.equal(await evaluate(`${pause}.previousElementSibling.id === "voice-input" &&
+    ${pause}.nextElementSibling === ${cancel}`), true);
+
+  await server.pausePromptCompletion(true);
+  await evaluate(send("Work that can be paused"));
+  await server.waitForPrompt("Work that can be paused");
+  await waitFor(`!${pause}.disabled`);
+  await evaluate(`${pause}.click()`);
+  await waitFor(`${pause}.dataset.paused === "true" && !${pause}.disabled && ${cancel}.disabled`);
+  assert.equal(await evaluate(`document.querySelector("#send-prompt").disabled`), true);
+  await server.pausePromptCompletion(false);
+
+  await reload();
+  await waitFor(`${pause}?.getAttribute("aria-label") === "Resume conversation" && !${pause}.disabled`);
+  assert.equal(await evaluate(`document.querySelector("#messages").textContent.includes("Work that can be paused")`), true);
+  await evaluate(`${pause}.click()`);
+  await waitFor(`${pause}.dataset.paused === "false" && ${pause}.disabled && ${cancel}.disabled`);
+
+  await server.pausePromptCompletion(true);
+  await evaluate(send("Work to cancel without pausing"));
+  await server.waitForPrompt("Work to cancel without pausing");
+  await waitFor(`!${pause}.disabled && !${cancel}.disabled`);
+  await evaluate(`${cancel}.click()`);
+  await waitFor(`${pause}.dataset.paused === "false" && ${pause}.disabled && ${cancel}.disabled`);
+  assert.deepEqual(await server.metadata("session-pauses.json"), {});
+  assert.equal((await server.requests()).filter((request) => request.method === "session/cancel").length, 2);
 });
 
 test("sets a session credit limit before the first prompt and edits it after reloading", {
@@ -9133,9 +9186,10 @@ test("sets a session credit limit before the first prompt and edits it after rel
   const server = await startTestServer(t, { profileSessions: true, earlyUsageCheckpointNano: 30_000_000_000 });
   const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
   const trigger = `document.querySelector("#session-limit-button")`;
-  const summary = `document.querySelector("#session-limit-summary")?.textContent`;
-  const buttonWidth = `${trigger}.getBoundingClientRect().width`;
-  const warningDisplay = `getComputedStyle(${trigger}.querySelector(".session-limit-warning")).display`;
+  const summary = `document.querySelector("#usage-aic").textContent`;
+  const spend = `document.querySelector("#session-usage-value")`;
+  const usage = `document.querySelector("#session-usage-button")`;
+  const editLimit = () => evaluate(`${usage}.click(); ${trigger}.click()`);
   const dialog = `document.querySelector("#session-limit-dialog")`;
   const input = `document.querySelector("#session-limit-input")`;
   const submit = (value: number) => evaluate(`
@@ -9144,42 +9198,44 @@ test("sets a session credit limit before the first prompt and edits it after rel
   `);
 
   await waitFor(`document.querySelector("#model-select")?.disabled === false &&
-    ${trigger}?.disabled === false && ${summary} === "Limit"`);
-  await evaluate(`${trigger}.click()`);
+    ${trigger}?.disabled === false && ${summary} === "No usage reported yet."`);
+  await editLimit();
   await submit(29);
   assert.equal(await evaluate(`${dialog}.open && ${input}.validity.rangeUnderflow`), true);
   await submit(30);
   assert.equal(await evaluate(`${dialog}.open`), false);
-  assert.equal(await evaluate(summary), "30 cr");
-  await evaluate(`${trigger}.click()`);
+  assert.equal(await evaluate(summary), "Limit: 30 cr");
+  assert.equal(await evaluate(`${spend}.textContent`), "— / 30 cr");
+  assert.equal(await evaluate(`document.activeElement === ${usage}`), true);
+  await editLimit();
   assert.equal(await evaluate(`${input}.value`), "30");
   await evaluate(`${input}.value = "100"; document.querySelector("#session-limit-cancel").click()`);
-  assert.equal(await evaluate(summary), "30 cr");
-  assert.equal(await evaluate(warningDisplay), "none");
-  const widthBeforeLimit = await evaluate(buttonWidth);
+  assert.equal(await evaluate(summary), "Limit: 30 cr");
+  assert.equal(await evaluate(`${usage}.dataset.reached`), "false");
   await evaluate(`
     document.querySelector("#prompt-input").value = "Start with a credit cap";
     document.querySelector("#composer").requestSubmit();
   `);
-  await waitFor(`${trigger}.dataset.reached === "true" && !${trigger}.disabled`);
-  assert.equal(await evaluate(summary), "30 cr");
-  assert.equal(await evaluate(buttonWidth), widthBeforeLimit);
-  assert.notEqual(await evaluate(warningDisplay), "none");
-  assert.match(String(await evaluate(`${trigger}.getAttribute("aria-label")`)), /limit reached/i);
+  await waitFor(`${usage}.dataset.reached === "true" && !${trigger}.disabled`);
+  assert.equal(await evaluate(summary), "30 / 30 cr");
+  assert.equal(await evaluate(`${spend}.textContent`), "30 / 30 cr");
+  assert.match(String(await evaluate(`document.querySelector("#usage-limit-warning").textContent`)), /limit reached/i);
   const sessionId = await evaluate(`document.querySelector(".session-item.active").dataset.sessionId`);
   assert.equal(typeof sessionId, "string");
   assert.notEqual(sessionId, server.sessionId);
-  const usage = await server.metadata("session-usage.json");
-  assert.ok(isRecord(usage) && typeof sessionId === "string" && isRecord(usage[sessionId]));
-  assert.equal(usage[sessionId].creditLimit, 30);
+  const persistedUsage = await server.metadata("session-usage.json");
+  assert.ok(isRecord(persistedUsage) && typeof sessionId === "string" && isRecord(persistedUsage[sessionId]));
+  assert.equal(persistedUsage[sessionId].creditLimit, 30);
   await reload();
-  await waitFor(`${summary} === "30 cr" && ${trigger}.dataset.reached === "true" && !${trigger}.disabled`);
-  await evaluate(`${trigger}.click()`);
+  await waitFor(`${summary} === "30 / 30 cr" && ${usage}.dataset.reached === "true" && !${trigger}.disabled`);
+  await editLimit();
   await submit(100);
-  await waitFor(`${summary} === "100 cr" && !${dialog}.open`);
-  assert.equal(await evaluate(warningDisplay), "none");
-  await evaluate(`${trigger}.click(); document.querySelector("#session-limit-remove").click()`);
-  await waitFor(`${summary} === "Limit" && !${dialog}.open`);
+  await waitFor(`${summary} === "30 / 100 cr" && !${dialog}.open`);
+  assert.equal(await evaluate(`${spend}.textContent`), "30 / 100 cr");
+  assert.equal(await evaluate(`${usage}.dataset.reached`), "false");
+  await editLimit();
+  await evaluate(`document.querySelector("#session-limit-remove").click()`);
+  await waitFor(`${summary} === "30 cr" && !${dialog}.open`);
   const latest = await server.metadata("session-usage.json");
   assert.ok(isRecord(latest) && isRecord(latest[sessionId]));
   assert.equal(latest[sessionId].creditLimit, undefined);
@@ -9191,7 +9247,7 @@ test("saves days off picked on the Days off calendar and applies them to the quo
 }, async (t) => {
   const server = await startTestServer(t, { quotaCommand: "success" });
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "12.06 / 300"`);
+  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "4%"`);
   await evaluate(`
     document.querySelector("#composer-more-button").click();
     document.querySelector("#quota-config-open").click();
@@ -9231,78 +9287,116 @@ test("saves days off picked on the Days off calendar and applies them to the quo
   await waitFor(`[...document.querySelectorAll("#usage-quota-details-rows tr")].some((row) => row.children[0].textContent === "Today" && row.children[2].textContent === ${JSON.stringify(dailyBudget)})`);
 });
 
-test("shows the quota table only while the quota is hovered", {
+test("opens composer popovers on hover without taking focus from the prompt", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, quotaCommand: "success" });
+  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const input = `document.querySelector("#prompt-input")`;
+  await waitFor(`${input}?.disabled === false && document.querySelector("#model-select")?.disabled === false &&
+    document.querySelector("#usage-quota-value")?.textContent === "4%"`);
+  await evaluate(`${input}.focus()`);
+
+  const center = async (selector: string) => await evaluate(`(() => {
+    const { left, top, width, height } = document.querySelector("${selector}").getBoundingClientRect();
+    return { x: left + width / 2, y: top + height / 2, top };
+  })()`) as { x: number; y: number; top: number };
+  const move = (x: number, y: number) => command("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+
+  for (const [trigger, panel] of [
+    ["#model-options-button", "#model-options"],
+    ["#session-usage-button", "#session-usage-details"],
+    ["#usage-button", "#usage-summary"]
+  ] as const) {
+    const open = `document.querySelector("${panel}").matches(":popover-open")`;
+    const button = await center(trigger);
+    await move(button.x, button.y);
+    assert.equal(await evaluate(open), true);
+    assert.equal(await evaluate(`document.activeElement === ${input}`), true);
+
+    const popup = await center(panel);
+    await move(button.x, button.top - 3);
+    await move(popup.x, popup.y);
+    assert.equal(await evaluate(`new Promise((resolve) => setTimeout(() => resolve(${open}), 250))`), true);
+
+    await move(0, 0);
+    await waitFor(`!${open}`);
+  }
+});
+
+test("opens and dismisses quota details with the keyboard", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
   const server = await startTestServer(t, { quotaCommand: "success" });
   const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "12.06 / 300"`);
-  const display = `getComputedStyle(document.querySelector("#usage-quota-details")).display`;
-  assert.equal(await evaluate(display), "none");
-  const center = await evaluate(`(() => {
-    const rect = document.querySelector("#usage-quota-metric").getBoundingClientRect();
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-  })()`) as { x: number; y: number };
-  await command("Input.dispatchMouseEvent", { type: "mouseMoved", ...center }, sessionId);
-  await waitFor(`${display} === "block"`);
-  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }, sessionId);
-  await waitFor(`${display} === "none"`);
+  await waitFor(`document.querySelector("#usage-quota-value")?.textContent === "4%"`);
+  const trigger = `document.querySelector("#usage-button")`;
+  const open = `document.querySelector("#usage-summary").matches(":popover-open")`;
+  assert.equal(await evaluate(open), false);
+  await evaluate(`${trigger}.focus()`);
+  await pressBrowserKey(command, sessionId, "Enter");
+  await waitFor(`${open} && document.querySelector("#usage-quota-details").offsetHeight > 0`);
+  await pressBrowserKey(command, sessionId, "Escape");
+  await waitFor(`!${open} && document.activeElement === ${trigger}`);
 });
 
-test("shows session and context details immediately on hover", {
+test("keeps session credits visible and shows context usage and warnings with the session", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
-  const server = await startTestServer(t, { profileSessions: true, nativeMessages: true, aicUsageEvents: 1 });
-  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const server = await startTestServer(t, {
+    profileSessions: true, nativeMessages: true, aicUsageEvents: 1, contextTokensUsed: 244_800
+  });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
   const session = `document.querySelector('button.session-item[data-session-id="${server.sessionId}"]')`;
   await waitFor(`Boolean(${session})`);
   await evaluate(`${session}.click()`);
   await waitFor(`!document.querySelector("#prompt-input").disabled`);
+  const warning = `document.querySelector("#usage-context-warning")`;
+  assert.equal(await evaluate(`${warning}.hidden`), true);
   await evaluate(`
-    const input = document.querySelector("#prompt-input");
-    input.value = "usage details hover";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#prompt-input").value = "Usage details";
     document.querySelector("#composer").requestSubmit();
   `);
-  await server.waitForPrompt("usage details hover");
-  await waitFor(`document.querySelector("#usage-aic").textContent === "1 cr" && !document.querySelector("#usage-context-metric").hidden`);
-  const metrics = [
-    ["usage-aic-metric", "usage-aic-details", "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit."],
-    ["usage-context-metric", "usage-context-details", "Latest ACP-reported context usage: tokens used / total context-window size."]
-  ];
-  for (const [metric, details, text] of metrics) {
-    const display = `getComputedStyle(document.querySelector("#${details}")).display`;
-    assert.equal(await evaluate(display), "none");
-    assert.equal(await evaluate(`document.querySelector("#${details}").textContent`), text);
-    const center = await evaluate(`(() => {
-      const rect = document.querySelector("#${metric}").getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    })()`) as { x: number; y: number };
-    await command("Input.dispatchMouseEvent", { type: "mouseMoved", ...center }, sessionId);
-    await waitFor(`${display} === "block"`);
-    await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }, sessionId);
-    await waitFor(`${display} === "none"`);
-  }
+  await server.waitForPrompt("Usage details");
+  const spend = `document.querySelector("#session-usage-value")`;
+  const sessionDetails = `document.querySelector("#session-usage-details")`;
+  const context = `document.querySelector("#usage-context")`;
+  await waitFor(`${spend}.textContent === "1 cr" && !${warning}.hidden`);
+  assert.equal(await evaluate(`${warning}.textContent`), "Context 90%");
+  assert.equal(await evaluate(`${warning}.closest("button").id`), "session-usage-button");
+  assert.equal(await evaluate(`${spend}.offsetHeight > 0`), true);
+  await evaluate(`document.querySelector("#usage-button").click()`);
+  assert.equal(await evaluate(`${sessionDetails}.matches(":popover-open")`), false);
+  assert.equal(await evaluate(`${spend}.offsetHeight > 0`), true);
+  assert.equal(await evaluate(`${context}.offsetHeight`), 0);
+  await evaluate(`document.querySelector("#session-usage-button").click()`);
+  assert.equal(await evaluate(`${context}.offsetHeight > 0 && ${context}.textContent === "244,800 / 272,000 tokens"`), true);
+  assert.equal(await evaluate(`(() => {
+    const heading = document.querySelector("#session-usage-details h2").getBoundingClientRect();
+    const amount = document.querySelector("#usage-aic").getBoundingClientRect();
+    const button = document.querySelector("#session-limit-button").getBoundingClientRect();
+    return button.left >= Math.max(heading.right, amount.right) &&
+      Math.abs((button.top + button.bottom) / 2 - (heading.top + amount.bottom) / 2) < 1;
+  })()`), true, "The limit button is centered beside the heading and amount together");
 });
 
-test("shows a focusable warning when the GitHub CLI cannot retrieve quota", {
+test("keeps usage details available when the GitHub CLI cannot retrieve quota", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
   const server = await startTestServer(t, { quotaCommand: "missing" });
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  await waitFor(`Boolean(document.querySelector("#usage-quota-warning")) && !document.querySelector("#usage-quota-warning").hidden`);
+  const button = `document.querySelector("#usage-button")`;
+  await waitFor(`${button}?.dataset.quotaUnavailable === "true"`);
+  await evaluate(`${button}.click()`);
   assert.equal(
-    await evaluate(`document.querySelector("#usage-quota-warning").title`),
+    await evaluate(`document.querySelector("#usage-quota-status").textContent`),
     "GitHub CLI (gh) not available or not authenticated; quota could not be retrieved."
   );
-  assert.equal(
-    await evaluate(`document.querySelector("#usage-quota-warning").getAttribute("tabindex")`),
-    "0"
-  );
-  assert.equal(await evaluate(`document.querySelector("#usage-quota-value").hidden`), true);
+  assert.equal(await evaluate(`document.querySelector("#usage-summary").matches(":popover-open")`), true);
   assert.equal(await evaluate(`document.querySelector("#usage-quota-details").hidden`), true);
 });
 
@@ -9322,8 +9416,7 @@ test("refreshes quota after each AIC usage update", {
   await waitFor(`Boolean(${session})`);
   await evaluate(`${session}.click()`);
   await waitFor(`!document.querySelector("#prompt-input").disabled`);
-  await waitFor(`document.querySelector("#usage-quota-value").textContent === "12.06 / 300"`);
-  assert.equal(await evaluate(`document.querySelector("#usage-quota-today").textContent`), "+0 today");
+  await waitFor(`document.querySelector("#usage-quota-value").textContent === "4%"`);
   const details = await evaluate(`({
     title: document.querySelector("#usage-quota-details-title").textContent,
     rows: Array.from(document.querySelectorAll("#usage-quota-details-rows tr"), (row) => Array.from(row.children, (cell) => cell.textContent))
@@ -9342,15 +9435,10 @@ test("refreshes quota after each AIC usage update", {
     document.querySelector("#composer").requestSubmit();
   `);
   await server.waitForPrompt("quota refresh test");
-  await waitFor(`document.querySelector("#usage-aic").textContent === "2 cr"`);
-  assert.equal(
-    await evaluate(`document.querySelector("#usage-aic-metric .usage-label").textContent`),
-    "SESSION"
-  );
-  assert.equal(
-    await evaluate(`document.querySelector("#usage-aic-details").textContent`),
-    "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit."
-  );
+  await waitFor(`document.querySelector("#usage-aic").textContent === "2 cr" &&
+    !document.querySelector("#usage-context-metric").hidden`);
+  assert.equal(await evaluate(`document.querySelector("#usage-context-warning").hidden`), true);
+  assert.equal(await evaluate(`document.querySelector("#usage-aic-details").hidden`), true);
   const deadline = Date.now() + 5_000;
   while ((await server.githubCliRequests()).length < 4) {
     assert.ok(Date.now() < deadline, "Quota was not refreshed for every AIC update");
@@ -10886,7 +10974,7 @@ test("preserves the draft and attachments when an empty conversation changes mod
   assert.ok(prompt && Array.isArray(prompt.prompt) && isRecord(prompt.prompt[1]));
   assert.equal(prompt.prompt[1].type, "image");
   assert.equal(prompt.prompt[1].data, imageData);
-  assert.match(String(await evaluate(`document.querySelector('#usage-context').textContent`)), /968K/);
+  assert.equal(await evaluate(`document.querySelector('#usage-context').textContent`), "100 / 968,000 tokens");
 });
 
 test("disables MCP recovery across conversations and restores it when background work finishes", {
@@ -11418,7 +11506,7 @@ for (const originalActivity of ["2026-10-01T10:00:00.000Z", null]) {
     const historyReady = `document.querySelector("#messages")?.textContent.includes("Native historical reply") &&
       document.querySelector("#messages").getAttribute("aria-busy") === "false" &&
       !document.querySelector("#usage-context-metric").hidden &&
-      !document.querySelector("#usage-aic-metric").hidden`;
+      document.querySelector("#session-usage-value").textContent === "1 cr"`;
     assert.deepEqual(await evaluate(order), initialOrder);
     const originalLabel = await evaluate(oldTime);
     if (originalActivity === null) {

@@ -167,26 +167,27 @@
           <div id="drop-hint" class="drop-hint" hidden>Drop files here</div>
           <div class="composer-footer">
             <span id="composer-hint" class="visually-hidden" aria-live="polite"></span>
-            <div class="composer-settings" aria-label="Model settings">
-              <div class="composer-model-controls" role="group" aria-label="Model and session settings">
-                <label class="setting-control composer-setting composer-setting-dropdown" title="Model">
-                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4"></path></svg>
-                  <span class="visually-hidden">Model</span>
-                  <select id="model-select" disabled>
-                    <option value="">Start a conversation</option>
-                  </select>
-                </label>
-                <button id="model-options-button" class="composer-setting composer-setting-button composer-setting-dropdown" type="button" popovertarget="model-options" title="Model options">
-                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10M9 4v4m5 2v4m-8 2v4"></path></svg>
-                  <span class="visually-hidden">Model options:</span>
-                  <span id="model-options-summary">Options</span>
-                </button>
-                <div id="model-options" class="model-options-popover" popover role="group" aria-label="Model options">
+            <div class="composer-settings" role="group" aria-label="Model settings and usage">
+              <button id="model-options-button" class="composer-setting composer-setting-button composer-setting-dropdown" type="button" popovertarget="model-options">
+                <span class="visually-hidden">Model settings:</span>
+                <span id="model-current">Model</span>
+                <span id="model-options-summary"></span>
+              </button>
+              <div id="model-options" class="composer-popover" popover role="group" aria-label="Model settings">
+                  <label class="model-options-field">
+                    <span>Model</span>
+                    <span class="composer-setting composer-setting-dropdown">
+                      <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4"></path></svg>
+                      <select id="model-select" autofocus disabled>
+                        <option value="">Start a conversation</option>
+                      </select>
+                    </span>
+                  </label>
                   <label class="model-options-field">
                     <span>Context window</span>
                     <span class="composer-setting composer-setting-dropdown">
                       <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"></path><path d="m3 13 9 5 9-5"></path></svg>
-                      <select id="context-select" autofocus>
+                      <select id="context-select">
                         <option value="default">Default</option>
                         <option value="long_context">Long</option>
                       </select>
@@ -201,61 +202,63 @@
                       </select>
                     </span>
                   </label>
-                </div>
-                <button id="session-limit-button" class="composer-setting composer-setting-button" type="button" aria-haspopup="dialog" aria-controls="session-limit-dialog" title="Set the session credit limit" disabled>
-                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true">
-                    <path class="session-limit-gauge" d="M4 17a8 8 0 1 1 16 0H4Zm8-2 3-4"></path>
-                    <path class="session-limit-warning" d="M12 3 2 21h20L12 3ZM12 9v5m0 3h.01"></path>
-                  </svg>
-                  <span id="session-limit-summary">Limit</span>
-                </button>
               </div>
-              <div id="usage-summary" class="usage-summary" hidden aria-live="polite">
-                <div id="usage-aic-metric" class="usage-metric" hidden>
-                  <span class="usage-label">SESSION</span>
-                  <span id="usage-aic" class="usage-value usage-aic"></span>
-                  <div id="usage-aic-details" class="usage-popover" aria-hidden="true"></div>
-                </div>
-                <div id="usage-context-metric" class="usage-metric" hidden>
-                  <span class="usage-label">Context</span>
-                  <span id="usage-context" class="usage-value"></span>
-                  <div id="usage-context-details" class="usage-popover" aria-hidden="true"></div>
-                </div>
-                <div id="usage-quota-metric" class="usage-metric">
-                  <span class="usage-label">Quota</span>
-                  <span class="usage-value quota-value">
-                    <span id="usage-quota-value">Loading...</span>
-                    <span id="usage-quota-today" class="quota-today" hidden></span>
-                    <span
-                      id="usage-quota-warning"
-                      class="quota-warning"
-                      role="img"
-                      tabindex="0"
-                      aria-label="GitHub CLI (gh) not available or not authenticated; quota could not be retrieved."
-                      title="GitHub CLI (gh) not available or not authenticated; quota could not be retrieved."
-                      hidden
-                    >
-                      <svg class="quota-warning-icon" viewBox="0 0 24 24" aria-hidden="true">
-                        <path d="M12 3 2 21h20L12 3Z"></path>
-                        <path d="M12 9v5m0 3h.01"></path>
-                      </svg>
-                    </span>
-                  </span>
-                  <div id="usage-quota-details" class="usage-popover quota-details" aria-hidden="true" hidden>
-                    <p id="usage-quota-details-title" class="quota-details-title"></p>
-                    <table class="quota-details-table">
-                      <thead>
-                        <tr>
-                          <th scope="col"></th>
-                          <th scope="col">Used</th>
-                          <th scope="col">Budget</th>
-                          <th scope="col">Left</th>
-                        </tr>
-                      </thead>
-                      <tbody id="usage-quota-details-rows"></tbody>
-                    </table>
+              <button id="session-usage-button" class="composer-setting composer-setting-button composer-setting-dropdown" type="button" popovertarget="session-usage-details" aria-describedby="usage-limit-warning">
+                <span class="visually-hidden">Session credits:</span>
+                <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="9" cy="9" r="6"></circle>
+                  <path d="M15 10a6 6 0 1 1-5 5M9 7v4"></path>
+                </svg>
+                <span id="session-usage-value" class="usage-aic">&mdash;</span>
+                <span id="usage-context-warning" hidden></span>
+                <span id="usage-limit-warning" hidden></span>
+                <svg class="composer-setting-icon usage-warning-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3 2 21h20L12 3ZM12 9v5m0 3h.01"></path>
+                </svg>
+              </button>
+              <div id="session-usage-details" class="composer-popover usage-popover" popover role="group" aria-label="Session usage" tabindex="-1" autofocus>
+                <div class="usage-metric">
+                  <div class="usage-metric-heading">
+                    <div>
+                      <h2 class="usage-label">Session credits</h2>
+                      <p id="usage-aic" class="usage-value usage-aic"></p>
+                    </div>
+                    <button id="session-limit-button" class="composer-setting composer-setting-button" type="button" aria-haspopup="dialog" aria-controls="session-limit-dialog" title="Set the session credit limit" disabled>Set limit</button>
                   </div>
+                  <p id="usage-aic-details" class="usage-description" hidden></p>
                 </div>
+                <section id="usage-context-metric" class="usage-metric" aria-labelledby="usage-context-title" hidden>
+                  <h2 id="usage-context-title" class="usage-label">Context</h2>
+                  <p id="usage-context" class="usage-value"></p>
+                </section>
+              </div>
+              <button id="usage-button" class="composer-setting composer-setting-button composer-setting-dropdown" type="button" popovertarget="usage-summary" aria-describedby="usage-quota-status">
+                <span class="visually-hidden">Account quota:</span>
+                <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="8"></circle>
+                  <path d="M12 4v8h8"></path>
+                </svg>
+                <span id="usage-quota-value">&hellip;</span>
+                <svg class="composer-setting-icon usage-warning-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3 2 21h20L12 3ZM12 9v5m0 3h.01"></path>
+                </svg>
+              </button>
+              <div id="usage-summary" class="composer-popover usage-popover" popover role="group" aria-label="Account quota details" tabindex="-1" autofocus>
+                <section class="usage-metric" aria-labelledby="usage-quota-details-title">
+                  <h2 id="usage-quota-details-title" class="usage-label">Account quota</h2>
+                  <p id="usage-quota-status" class="usage-description">Loading quota...</p>
+                  <table id="usage-quota-details" class="quota-details-table" hidden>
+                    <thead>
+                      <tr>
+                        <th scope="col"></th>
+                        <th scope="col">Used</th>
+                        <th scope="col">Budget</th>
+                        <th scope="col">Left</th>
+                      </tr>
+                    </thead>
+                    <tbody id="usage-quota-details-rows"></tbody>
+                  </table>
+                </section>
               </div>
             </div>
             <div class="composer-actions" aria-label="Conversation actions">
@@ -364,9 +367,15 @@
                   <path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3m-4 0h8"></path>
                 </svg>
               </button>
+              <button id="pause-prompt" class="secondary-button icon-button" type="button" aria-label="Pause conversation" title="Pause conversation" data-paused="false" disabled>
+                <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path class="pause-prompt-icon" d="M9 5v14m6-14v14"></path>
+                  <path class="resume-prompt-icon" d="m8 5 12 7-12 7Z"></path>
+                </svg>
+              </button>
               <button id="cancel-prompt" class="secondary-button icon-button" type="button" aria-label="Cancel current prompt" title="Cancel current prompt" disabled>
                 <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 6 12 12M18 6 6 18"></path>
+                  <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"></rect>
                 </svg>
               </button>
               <button id="send-prompt" class="send-button icon-button" type="submit" aria-label="Send prompt" title="Send prompt">

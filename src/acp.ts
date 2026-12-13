@@ -457,7 +457,8 @@ export class AcpConnection {
   public async prompt(
     session: SessionInfo,
     prompt: PromptContentBlock[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDispatch?: () => void
   ): Promise<string | undefined> {
     await this.start();
     if (this.busySessions.has(session.sessionId)) {
@@ -484,6 +485,7 @@ export class AcpConnection {
           },
           0
         );
+        onDispatch?.();
         result = await Promise.race([request, watch.stalled]);
       } catch (error) {
         if (error instanceof PromptStalledError) {
@@ -1426,7 +1428,8 @@ export class AcpConnectionManager {
   public async prompt(
     session: SessionInfo,
     prompt: PromptContentBlock[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDispatch?: () => void
   ): Promise<string | undefined> {
     return this.withSessionPrompt(session.sessionId, async () => {
       if (signal?.aborted) {
@@ -1439,7 +1442,7 @@ export class AcpConnectionManager {
       if (this.unpromptedSessions.delete(session.sessionId)) {
         this.schedulePreferencesSave();
       }
-      const result = await connection.prompt(session, prompt, signal);
+      const result = await connection.prompt(session, prompt, signal, onDispatch);
       this.rememberSessionConfig(
         session.sessionId,
         connection.getConfigOptions(session.sessionId),

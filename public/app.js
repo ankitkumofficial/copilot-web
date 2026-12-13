@@ -286,6 +286,7 @@ function createConversationState(sessionId = null) {
     busy: false,
     activePromptKey: null,
     cancelRequested: false,
+    pauseRequest: null,
     recoveredPrompt: false,
     recoveredPromptId: null,
     recoveredPromptPollTimer: null,
@@ -835,9 +836,9 @@ const elements = {
   reasoningSelect: document.querySelector("#reasoning-select"),
   modelOptionsButton: document.querySelector("#model-options-button"),
   modelOptions: document.querySelector("#model-options"),
+  modelCurrent: document.querySelector("#model-current"),
   modelOptionsSummary: document.querySelector("#model-options-summary"),
   sessionLimitButton: document.querySelector("#session-limit-button"),
-  sessionLimitSummary: document.querySelector("#session-limit-summary"),
   sessionLimitDialog: document.querySelector("#session-limit-dialog"),
   sessionLimitForm: document.querySelector("#session-limit-form"),
   sessionLimitInput: document.querySelector("#session-limit-input"),
@@ -845,17 +846,19 @@ const elements = {
   sessionLimitCancel: document.querySelector("#session-limit-cancel"),
   sessionLimitSave: document.querySelector("#session-limit-save"),
   sessionLimitError: document.querySelector("#session-limit-error"),
+  sessionUsageButton: document.querySelector("#session-usage-button"),
+  sessionUsageDetails: document.querySelector("#session-usage-details"),
+  sessionUsageValue: document.querySelector("#session-usage-value"),
+  usageButton: document.querySelector("#usage-button"),
   usageSummary: document.querySelector("#usage-summary"),
-  usageAicMetric: document.querySelector("#usage-aic-metric"),
   usageAic: document.querySelector("#usage-aic"),
   usageContextMetric: document.querySelector("#usage-context-metric"),
   usageContext: document.querySelector("#usage-context"),
+  usageContextWarning: document.querySelector("#usage-context-warning"),
+  usageLimitWarning: document.querySelector("#usage-limit-warning"),
   usageAicDetails: document.querySelector("#usage-aic-details"),
-  usageContextDetails: document.querySelector("#usage-context-details"),
-  usageQuotaMetric: document.querySelector("#usage-quota-metric"),
   usageQuotaValue: document.querySelector("#usage-quota-value"),
-  usageQuotaToday: document.querySelector("#usage-quota-today"),
-  usageQuotaWarning: document.querySelector("#usage-quota-warning"),
+  usageQuotaStatus: document.querySelector("#usage-quota-status"),
   usageQuotaDetails: document.querySelector("#usage-quota-details"),
   usageQuotaDetailsTitle: document.querySelector("#usage-quota-details-title"),
   usageQuotaDetailsRows: document.querySelector("#usage-quota-details-rows"),
@@ -902,6 +905,7 @@ const elements = {
   moreActionsMenu: document.querySelector("#composer-more-menu"),
   send: document.querySelector("#send-prompt"),
   cancel: document.querySelector("#cancel-prompt"),
+  pause: document.querySelector("#pause-prompt"),
   permissionDialog: document.querySelector("#permission-dialog"),
   permissionTitle: document.querySelector("#permission-title"),
   permissionDescription: document.querySelector("#permission-description"),
@@ -1568,6 +1572,8 @@ function applyServerPromptState(sessionId, result, request = null) {
     promptId: result.busy === true && typeof result.promptId === "string"
       ? result.promptId
       : null,
+    paused: typeof result.paused === "boolean" ? result.paused : previous?.paused === true,
+    pauseAvailable: result.busy === true && result.pauseAvailable === true,
     revision: request ? previous?.revision ?? 0 : ++serverPromptRevision,
     requestId: request?.requestId ?? previous?.requestId ?? 0
   };
@@ -1582,6 +1588,7 @@ function applyServerPromptState(sessionId, result, request = null) {
 
 function canReloadMcp(conversation) {
   return Boolean(conversation) &&
+    !conversationIsPaused(conversation) &&
     !conversation.loading &&
     !conversation.configurationBusy &&
     !conversation.attachmentBusy &&
@@ -1651,8 +1658,11 @@ function renderConfigurationControls() {
   );
   const contextLabel = elements.contextSelect.selectedOptions[0]?.textContent;
   const reasoningLabel = elements.reasoningSelect.value && elements.reasoningSelect.selectedOptions[0]?.textContent;
-  elements.modelOptionsSummary.textContent = [contextLabel, reasoningLabel].filter(Boolean).join(" · ") || "Options";
-  renderSessionCreditLimit(conversation);
+  const modelLabel = (elements.modelSelect.value && elements.modelSelect.selectedOptions[0]?.textContent) || "Model";
+  const optionsLabel = [contextLabel, reasoningLabel].filter(Boolean).join(" · ");
+  elements.modelCurrent.textContent = modelLabel;
+  elements.modelOptionsSummary.textContent = optionsLabel;
+  renderSessionUsage(conversation);
   const reloadDisabled = !canReloadMcp(conversation);
   elements.reconnectTools.disabled = reloadDisabled;
 }
@@ -1663,16 +1673,41 @@ function hasReachedSessionCreditLimit(conversation) {
     conversation.usage.aicNano / 1_000_000_000 >= conversation.creditLimit;
 }
 
-function renderSessionCreditLimit(conversation) {
+function renderSessionUsage(conversation) {
   const limit = conversation.creditLimit;
+  const { aicNano, aicLimit, sessionAicNano, inheritedAicNano } = conversation.usage;
+  const hasAicUsage = Number.isFinite(aicNano);
+  const cap = limit === null ? "" : `${limit.toLocaleString()} cr`;
+  const spent = hasAicUsage ? formatAic(aicNano) : "—";
+  const showBranchBreakdown = !cap && Number.isFinite(sessionAicNano) && Number.isFinite(aicLimit);
+  const shownLimit = cap || (hasAicUsage && !showBranchBreakdown && Number.isFinite(aicLimit)
+    ? `${formatAic(aicLimit)} cr`
+    : "");
+  const summary = shownLimit ? `${spent} / ${shownLimit}` : hasAicUsage ? `${spent} cr` : spent;
   const reached = hasReachedSessionCreditLimit(conversation);
   const supported = state.capabilities.sessionCapabilities.creditLimit === true;
-  const label = limit === null ? "Limit" : `${limit.toLocaleString()} cr`;
-  elements.sessionLimitSummary.textContent = label;
+  elements.sessionUsageValue.textContent = summary;
+  elements.usageAic.textContent = !hasAicUsage
+    ? cap ? `Limit: ${cap}` : "No usage reported yet."
+    : showBranchBreakdown
+      ? `${summary} · session ${formatAic(sessionAicNano)} / ${formatAic(aicLimit)} cr`
+      : summary;
+  const usageDetails = reached
+    ? `${creditLimitStatus}. Raise or remove the limit to continue.`
+    : cap
+      ? "Reported AI credits used in this conversation against its Copilot Web limit."
+      : Number.isFinite(sessionAicNano)
+        ? branchUsageDetails(inheritedAicNano, sessionAicNano, aicLimit)
+        : "";
+  elements.usageAicDetails.textContent = usageDetails;
+  elements.usageAicDetails.hidden = !hasAicUsage || !usageDetails;
+  elements.sessionUsageButton.dataset.reached = String(reached);
+  elements.usageLimitWarning.textContent = reached ? creditLimitStatus : "";
+  elements.sessionLimitButton.textContent = cap ? "Edit limit" : "Set limit";
   elements.sessionLimitButton.dataset.reached = String(reached);
   elements.sessionLimitButton.setAttribute("aria-label", limit === null
     ? "Set the session credit limit"
-    : `${reached ? creditLimitStatus : "Session credit limit"}: ${label}`);
+    : `Edit session credit limit: ${cap}`);
   elements.sessionLimitButton.title = !supported
     ? "Restart Copilot Web to enable session credit limits."
     : reached
@@ -1680,12 +1715,6 @@ function renderSessionCreditLimit(conversation) {
       : limit === null ? "Set the session credit limit" : "Change the session credit limit";
   elements.sessionLimitButton.disabled = !supported || conversation.loading ||
     conversation.configurationBusy || promptIsActive(conversation);
-}
-
-function positionModelOptions() {
-  const { left, top } = elements.modelOptionsButton.getBoundingClientRect();
-  elements.modelOptions.style.setProperty("--options-left", `${left}px`);
-  elements.modelOptions.style.setProperty("--options-bottom", `${window.innerHeight - top + 6}px`);
 }
 
 async function changeSessionCreditLimit(limit) {
@@ -1698,7 +1727,7 @@ async function changeSessionCreditLimit(limit) {
     }
     conversation.creditLimit = limit;
     conversation.creationRequest = null;
-    renderSessionCreditLimit(conversation);
+    renderSessionUsage(conversation);
     elements.sessionLimitDialog.close();
     return;
   }
@@ -2404,20 +2433,40 @@ function promptIsActive(conversation = activeConversation()) {
   return Boolean(conversation && (conversation.busy || conversation.recoveredPrompt));
 }
 
+function conversationIsPaused(conversation) {
+  return serverPromptStates.get(conversation?.sessionId)?.paused === true;
+}
+
 // The working directory cannot change while a conversation loads or a reply runs.
 function conversationIsReplying(conversation = activeConversation()) {
   return Boolean(conversation) && (conversation.loading === true || promptIsActive(conversation));
 }
 
-function updateSendPromptAction(conversation = activeConversation()) {
-  const label = promptIsActive(conversation)
+function renderPromptControls(conversation = currentComposerConversation()) {
+  const prompt = serverPromptStates.get(conversation.sessionId);
+  const active = promptIsActive(conversation);
+  const paused = prompt?.paused === true;
+  const label = active && !paused
     ? "Interrupt current prompt and send"
     : "Send prompt";
   elements.send.title = label;
   elements.send.setAttribute("aria-label", label);
+  elements.send.disabled = conversation.loading || conversation.configurationBusy ||
+    conversation.attachmentBusy || paused || conversation.pauseRequest !== null;
+  elements.cancel.disabled = !active || paused || conversation.pauseRequest !== null;
+  const pauseLabel = paused ? "Resume conversation" : "Pause conversation";
+  elements.pause.dataset.paused = String(paused);
+  elements.pause.title = pauseLabel;
+  elements.pause.setAttribute("aria-label", pauseLabel);
+  elements.pause.disabled = conversation.loading || conversation.configurationBusy ||
+    conversation.pauseRequest !== null || conversation.cancelRequested ||
+    (paused ? active || prompt.busy : !prompt?.pauseAvailable);
 }
 
 function setStatus(message, conversation = activeConversation() ?? state.composer) {
+  if (message === "Ready" && conversationIsPaused(conversation)) {
+    message = "Conversation paused";
+  }
   if (conversation) {
     conversation.status = message;
   }
@@ -2814,17 +2863,9 @@ function formatAic(nanoAiu) {
   return credits.toFixed(2).replace(/\.?0+$/, "");
 }
 
-const contextTokenFormatter = new Intl.NumberFormat(undefined, {
-  notation: "compact",
-  maximumFractionDigits: 1
-});
+const contextTokenFormatter = new Intl.NumberFormat();
 
 const quotaNumberFormatter = new Intl.NumberFormat(undefined, {
-  maximumFractionDigits: 2
-});
-
-const quotaCompactFormatter = new Intl.NumberFormat(undefined, {
-  notation: "compact",
   maximumFractionDigits: 2
 });
 
@@ -2833,15 +2874,14 @@ const quotaPercentFormatter = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 1
 });
 
-function formatContextTokens(tokens) {
-  return contextTokenFormatter.format(tokens);
-}
+const usagePercentFormatter = new Intl.NumberFormat(undefined, { style: "percent" });
+const contextUsageWarningThreshold = 0.9;
 
 function renderQuotaDetails(quota) {
   const { used, total, pace } = quota;
   const rows = [["Overall", used, total]];
-  if (pace && quota.today) {
-    rows.push(["Today", quota.today.used, pace.dailyBudget]);
+  if (quota.today) {
+    rows.push(["Today", quota.today.used, pace?.dailyBudget ?? null]);
   }
   if (pace) {
     rows.push(["To date", used, pace.limitToDate]);
@@ -2854,9 +2894,9 @@ function renderQuotaDetails(quota) {
     const header = document.createElement("th");
     header.scope = "row";
     header.textContent = label;
-    const cells = [spent, budget, budget - spent].map((value) => {
+    const cells = [spent, budget, budget === null ? null : budget - spent].map((value) => {
       const cell = document.createElement("td");
-      cell.textContent = quotaNumberFormatter.format(value);
+      cell.textContent = value === null ? "—" : quotaNumberFormatter.format(value);
       return cell;
     });
     row.replaceChildren(header, ...cells);
@@ -2867,24 +2907,17 @@ function renderQuotaDetails(quota) {
 function renderQuota() {
   const quota = state.quota;
   const available = quota.status === "available";
-  elements.usageQuotaMetric.hidden = false;
+  const unavailable = quota.status === "unavailable";
+  elements.usageButton.dataset.quotaUnavailable = String(unavailable);
+  elements.usageQuotaStatus.hidden = available;
+  elements.usageQuotaStatus.textContent = available ? "" : unavailable ? quotaUnavailableMessage : "Loading quota...";
   elements.usageQuotaDetails.hidden = !available;
   if (available) {
     renderQuotaDetails(quota);
   }
-  elements.usageQuotaWarning.hidden = quota.status !== "unavailable";
-  elements.usageQuotaWarning.title = quotaUnavailableMessage;
-  elements.usageQuotaWarning.setAttribute("aria-label", quotaUnavailableMessage);
-  elements.usageQuotaValue.hidden = quota.status === "unavailable";
-  elements.usageQuotaValue.textContent = available
-    ? `${quotaCompactFormatter.format(quota.used)} / ${quotaCompactFormatter.format(quota.total)}`
-    : quota.status === "loading"
-      ? "Loading..."
-      : "";
-  elements.usageQuotaToday.hidden = !(available && quota.today);
-  elements.usageQuotaToday.textContent = available && quota.today
-    ? `+${quotaCompactFormatter.format(quota.today.used)} today`
-    : "";
+  elements.usageQuotaValue.textContent = available && quota.total > 0
+    ? usagePercentFormatter.format(quota.used / quota.total)
+    : quota.status === "loading" ? "…" : "—";
 }
 
 function parseQuotaPace(value) {
@@ -3046,48 +3079,23 @@ function renderUsage(conversation = activeConversation()) {
   if (conversation !== activeConversation()) {
     return;
   }
-  const { aicNano, aicLimit, sessionAicNano, inheritedAicNano } = conversation?.usage ?? {
-    aicNano: null,
-    aicLimit: null,
-    sessionAicNano: null,
-    inheritedAicNano: null
-  };
-  const { used, size } = conversation?.contextUsage ?? {
-    used: null,
-    size: null
-  };
-  const hasAicUsage = Number.isFinite(aicNano);
-  const creditLimit = conversation?.creditLimit ?? null;
+  const { used, size } = conversation?.contextUsage ?? {};
   const hasContextUsage = Number.isFinite(used) &&
     used >= 0 &&
     Number.isFinite(size) &&
     size > 0;
-
-  elements.usageAicMetric.hidden = !hasAicUsage;
+  const contextRatio = hasContextUsage ? used / size : 0;
+  const warnContext = contextRatio >= contextUsageWarningThreshold;
   elements.usageContextMetric.hidden = !hasContextUsage;
-  elements.usageSummary.hidden = false;
-  elements.usageAicDetails.textContent = creditLimit !== null
-    ? "Reported AI credits used in this conversation against its Copilot Web limit."
-    : Number.isFinite(sessionAicNano)
-      ? branchUsageDetails(inheritedAicNano, sessionAicNano, aicLimit)
-      : "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
-  elements.usageContextDetails.textContent =
-    "Latest ACP-reported context usage: tokens used / total context-window size.";
+  elements.usageContextWarning.hidden = !warnContext;
+  elements.usageContextWarning.textContent = warnContext
+    ? `Context ${usagePercentFormatter.format(contextRatio)}`
+    : "";
+  elements.usageContext.textContent = hasContextUsage
+    ? `${contextTokenFormatter.format(used)} / ${contextTokenFormatter.format(size)} tokens`
+    : "";
   renderQuota();
-  if (conversation) {
-    renderSessionCreditLimit(conversation);
-  }
-  if (hasAicUsage) {
-    elements.usageAic.textContent = creditLimit !== null
-      ? `${formatAic(aicNano)} / ${creditLimit.toLocaleString()} cr`
-      : Number.isFinite(sessionAicNano) && Number.isFinite(aicLimit)
-        ? `${formatAic(aicNano)} cr · session ${formatAic(sessionAicNano)} / ${formatAic(aicLimit)} cr`
-        : `${formatAic(aicNano)}${Number.isFinite(aicLimit) ? ` / ${formatAic(aicLimit)}` : ""} cr`;
-  }
-  if (hasContextUsage) {
-    elements.usageContext.textContent =
-      `${formatContextTokens(used)} / ${formatContextTokens(size)}`;
-  }
+  renderSessionUsage(conversation ?? state.composer);
 }
 
 function branchUsageDetails(inheritedNano, sessionNano, limitNano) {
@@ -3793,6 +3801,7 @@ function createSessionRow(session, { archived = false, nested = false, depth = 0
 
 function renderConversationControls() {
   renderConfigurationControls();
+  renderPromptControls();
   syncChangesPanelSession();
   renderComposerStartingState();
 }
@@ -7356,11 +7365,6 @@ function setBusy(value, conversation = activeConversation()) {
   if (isActiveConversation(conversation)) {
     renderConnectionStatus();
     elements.input.disabled = conversation.loading;
-    elements.send.disabled = conversation.loading ||
-      conversation.configurationBusy ||
-      conversation.attachmentBusy;
-    updateSendPromptAction(conversation);
-    elements.cancel.disabled = !promptIsActive(conversation);
     updateAttachmentControls();
     renderConversationControls();
   } else {
@@ -7436,7 +7440,7 @@ function finishRecoveredPrompt(
   if (typeof completion.error === "string" && completion.error.length > 0) {
     showError(new Error(completion.error), conversation);
   } else {
-    setStatus(promptCompletionStatus(completion.stopReason), conversation);
+    setStatus(conversationIsPaused(conversation) ? "Conversation paused" : promptCompletionStatus(completion.stopReason), conversation);
   }
   void refreshSessions().catch((error) => showError(error, conversation));
   if (conversation.promptQueue.length > 0) {
@@ -7449,7 +7453,7 @@ function promptCompletionStatus(reason) {
   if (reason === creditLimitStopReason) {
     return creditLimitStatus;
   }
-  return reason === "cancelled" ? "Cancelled" : "Ready";
+  return reason === "paused" ? "Conversation paused" : reason === "cancelled" ? "Cancelled" : "Ready";
 }
 
 function scheduleRecoveredPromptPolling(conversation = activeConversation()) {
@@ -7510,10 +7514,6 @@ function setLoading(value, conversation = activeConversation()) {
   if (isActiveConversation(conversation)) {
     renderConnectionStatus();
     elements.input.disabled = value;
-    elements.send.disabled = value ||
-      conversation.configurationBusy ||
-      conversation.attachmentBusy;
-    elements.cancel.disabled = !promptIsActive(conversation);
     updateAttachmentControls();
     renderConversationControls();
     if (!value) {
@@ -7530,9 +7530,6 @@ function setConfigurationBusy(value, conversation = activeConversation()) {
   conversation.configurationBusy = value;
   renderSessionList();
   if (isActiveConversation(conversation)) {
-    elements.send.disabled = value ||
-      conversation.loading ||
-      conversation.attachmentBusy;
     updateAttachmentControls();
     renderConversationControls();
   }
@@ -8928,7 +8925,7 @@ async function refreshSessions() {
   }
   for (const sessionId of serverPromptStates.keys()) {
     if (!listedSessions.has(sessionId)) {
-      applyServerPromptState(sessionId, { busy: false }, request);
+      applyServerPromptState(sessionId, { busy: false, paused: false }, request);
     }
   }
   state.capabilities = result.capabilities ?? state.capabilities;
@@ -9135,12 +9132,7 @@ function activateConversation(sessionId) {
   renderMessages(conversation);
   setStatus(conversation.status ?? "Ready", conversation);
   elements.input.disabled = conversation.loading;
-  elements.send.disabled = conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy;
   updateAttachmentControls();
-  updateSendPromptAction(conversation);
-  elements.cancel.disabled = !promptIsActive(conversation);
   if (promptIsActive(conversation)) {
     scheduleRecoveredPromptPolling(conversation);
   }
@@ -9162,12 +9154,7 @@ function activateComposerConversation(conversation = state.composer) {
   renderMessages(conversation);
   setStatus(conversation.status ?? "Ready", conversation);
   elements.input.disabled = conversation.loading;
-  elements.send.disabled = conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy;
   updateAttachmentControls();
-  updateSendPromptAction(conversation);
-  elements.cancel.disabled = !promptIsActive(conversation);
   renderConnectionStatus();
 }
 
@@ -9411,7 +9398,7 @@ function applySessionReplacement(result, previousSessionId) {
   if (!session || typeof session.sessionId !== "string" || session.sessionId === previousSessionId) {
     return;
   }
-  applyServerPromptState(previousSessionId, { busy: false });
+  applyServerPromptState(previousSessionId, { busy: false, paused: false });
   const conversation = conversationState(previousSessionId, false);
   const wasActive = state.activeSessionId === previousSessionId;
   if (wasActive) {
@@ -10123,7 +10110,8 @@ async function drainPromptQueue(conversation = activeConversation()) {
   }
 
   conversation.drainPromise = (async () => {
-    if (conversation.busy || conversation.promptQueue.length === 0) {
+    if (conversation.busy || conversation.promptQueue.length === 0 ||
+      (conversationIsPaused(conversation) && !conversation.promptQueue[0].resume)) {
       return;
     }
 
@@ -10132,8 +10120,15 @@ async function drainPromptQueue(conversation = activeConversation()) {
     setBusy(true, conversation);
     let finalStatus = "Ready";
     while (conversation.promptQueue.length > 0) {
+      if (conversation.pauseRequest) {
+        await conversation.pauseRequest;
+      }
       if (conversation.promptRunId !== runId) {
         return;
+      }
+      if (conversationIsPaused(conversation) && !conversation.promptQueue[0]?.resume) {
+        finalStatus = "Conversation paused";
+        break;
       }
       const queuedPrompt = conversation.promptQueue.shift();
       renderSessionList();
@@ -10147,7 +10142,8 @@ async function drainPromptQueue(conversation = activeConversation()) {
       conversation.lastStreamRole = "user";
       conversation.currentAssistantMessageKey = null;
       setStatus(
-        queuedPrompt.reconnect
+        queuedPrompt.resume ? "Resuming conversation..."
+          : queuedPrompt.reconnect
           ? "Reloading MCP connections..."
           : conversation.promptQueue.length > 0
             ? `Copilot is working... ${conversation.promptQueue.length} queued`
@@ -10157,13 +10153,16 @@ async function drainPromptQueue(conversation = activeConversation()) {
       const controller = new AbortController();
       conversation.promptRequestController = controller;
       try {
-        const result = await api(`/api/sessions/${encodeURIComponent(queuedPrompt.sessionId)}/messages`, {
+        const action = queuedPrompt.resume ? "resume" : "messages";
+        const result = await api(`/api/sessions/${encodeURIComponent(queuedPrompt.sessionId)}/${action}`, {
           method: "POST",
           signal: controller.signal,
           ...(queuedPrompt.pendingSend ? {
             headers: submissionHeaders(queuedPrompt.pendingSend.id, queuedPrompt.pendingSend.scope)
           } : {}),
-          body: JSON.stringify(promptRequestBody(queuedPrompt))
+          body: JSON.stringify(queuedPrompt.resume
+            ? { clientPromptId: queuedPrompt.messageKey }
+            : promptRequestBody(queuedPrompt))
         });
         if (queuedPrompt.pendingSend) {
           forgetPendingSend(queuedPrompt.pendingSend.id, conversation);
@@ -10172,7 +10171,7 @@ async function drainPromptQueue(conversation = activeConversation()) {
           return;
         }
         finalStatus = promptCompletionStatus(result.stopReason);
-        if (result.stopReason !== "cancelled") {
+        if (result.stopReason !== "cancelled" && result.stopReason !== "paused" && !queuedPrompt.resume) {
           applyFallbackConversationTitle(queuedPrompt, conversation);
         }
         await refreshSessions();
@@ -10180,9 +10179,12 @@ async function drainPromptQueue(conversation = activeConversation()) {
           return;
         }
         conversation.cancelRequested = false;
+        if (result.stopReason === "paused") {
+          break;
+        }
       } catch (error) {
-        if (queuedPrompt.pendingSend && (error.code === "server-restarted" || error.code === creditLimitStopReason)) {
-          // Neither rejection sent this message to Copilot.
+        if (queuedPrompt.pendingSend && ["server-restarted", creditLimitStopReason, "session_paused"].includes(error.code)) {
+          // These rejections did not send this message to Copilot.
           retainPendingSendForReview(queuedPrompt.pendingSend, conversation);
         } else if (queuedPrompt.pendingSend && error.status) {
           forgetPendingSend(queuedPrompt.pendingSend.id, conversation);
@@ -10193,6 +10195,9 @@ async function drainPromptQueue(conversation = activeConversation()) {
         finalStatus = error.code === creditLimitStopReason ? creditLimitStatus : "Something went wrong";
         showError(error, conversation);
         conversation.cancelRequested = false;
+        if (queuedPrompt.resume && conversationIsPaused(conversation)) {
+          break;
+        }
       } finally {
         if (conversation.promptRequestController === controller) {
           conversation.promptRequestController = null;
@@ -10266,6 +10271,10 @@ function samePendingSubmission(left, right) {
 async function submitPrompt() {
   let conversation = currentComposerConversation();
   persistComposerDraft();
+  if (conversationIsPaused(conversation) || conversation.pauseRequest) {
+    setStatus("Resume the conversation before sending another prompt", conversation);
+    return;
+  }
   const text = elements.input.value;
   const selectionReferences = [...conversation.selections];
   const attachmentReferences = [...conversation.attachments];
@@ -10428,7 +10437,7 @@ async function submitPrompt() {
     }
     clearSentDraft(conversation, submission);
     firstPromptHeld = false;
-    enqueuePrompt(conversation, promptText, attachments, false, displayText, selections, pendingSend);
+    enqueuePrompt(conversation, promptText, attachments, { displayText, selections, pendingSend });
   } catch (error) {
     if (pendingSend) {
       if (error.status) {
@@ -10530,10 +10539,7 @@ function enqueuePrompt(
   conversation,
   text,
   attachments,
-  reconnect = false,
-  displayText = text,
-  selections = [],
-  pendingSend = null
+  { reconnect = false, displayText = text, selections = [], pendingSend = null, resume = false } = {}
 ) {
   const messageKey = pendingSend?.id ?? nextSyntheticMessageKey("local-user", conversation);
   const queuedPrompt = {
@@ -10543,6 +10549,7 @@ function enqueuePrompt(
     attachments,
     messageKey,
     reconnect,
+    resume,
     pendingSend
   };
   touchSessionActivity(conversation.sessionId);
@@ -10564,8 +10571,15 @@ function enqueuePrompt(
       }
     }
   }
-  conversation.promptQueue.push(queuedPrompt);
+  if (resume) {
+    conversation.promptQueue.unshift(queuedPrompt);
+  } else {
+    conversation.promptQueue.push(queuedPrompt);
+  }
   renderSessionList();
+  if (!resume && (conversationIsPaused(conversation) || conversation.pauseRequest)) {
+    return;
+  }
   if (promptIsActive(conversation)) {
     if (conversation.cancelRequested) {
       setStatus(
@@ -10609,14 +10623,52 @@ async function reconnectTools() {
       return;
     }
   }
-  enqueuePrompt(conversation, "/mcp reload", [], true);
+  enqueuePrompt(conversation, "/mcp reload", [], { reconnect: true });
+}
+
+async function togglePromptPause(conversation = activeConversation()) {
+  if (!conversation?.sessionId || elements.pause.disabled) {
+    return;
+  }
+  if (conversationIsPaused(conversation)) {
+    if (hasReachedSessionCreditLimit(conversation)) {
+      showError(new Error("Raise or remove the session credit limit before resuming."), conversation);
+      return;
+    }
+    enqueuePrompt(conversation, "Resume paused work", [], { resume: true });
+    return;
+  }
+  const sessionId = conversation.sessionId;
+  const promptId = serverPromptStates.get(sessionId)?.promptId;
+  if (!promptId) {
+    return;
+  }
+  const request = beginServerPromptStateRequest();
+  const pauseRequest = api(`/api/sessions/${encodeURIComponent(sessionId)}/pause`, {
+    method: "POST",
+    body: JSON.stringify({ promptId })
+  }).then((result) => {
+    const prompt = applyServerPromptState(sessionId, result, request);
+    if (prompt.paused) {
+      setStatus(prompt.busy ? "Pausing conversation..." : "Conversation paused", conversation);
+    }
+  }).catch((error) => {
+    showError(error, conversation);
+  }).finally(() => {
+    conversation.pauseRequest = null;
+    renderConversationControls();
+  });
+  conversation.pauseRequest = pauseRequest;
+  setStatus("Pausing conversation...", conversation);
+  renderConversationControls();
+  await pauseRequest;
 }
 
 async function cancelPrompt(statusMessage = "Cancelling...", conversation = activeConversation()) {
   if (!conversation?.sessionId || !promptIsActive(conversation)) {
     return;
   }
-  if (conversation.cancelRequested) {
+  if (conversation.cancelRequested || conversationIsPaused(conversation) || conversation.pauseRequest) {
     return;
   }
   const promptId = conversation.recoveredPrompt
@@ -10624,6 +10676,7 @@ async function cancelPrompt(statusMessage = "Cancelling...", conversation = acti
     : conversation.activePromptKey;
   conversation.cancelRequested = true;
   setStatus(statusMessage, conversation);
+  renderPromptControls();
   try {
     const result = await api(`/api/sessions/${encodeURIComponent(conversation.sessionId)}/cancel`, {
       method: "POST",
@@ -10637,11 +10690,13 @@ async function cancelPrompt(statusMessage = "Cancelling...", conversation = acti
       ) {
         conversation.cancelRequested = false;
         setStatus("The current prompt has already finished", conversation);
+        renderPromptControls();
       }
     }
   } catch (error) {
     conversation.cancelRequested = false;
     showError(error, conversation);
+    renderPromptControls();
   }
 }
 
@@ -10815,7 +10870,7 @@ function connectEvents() {
   source.addEventListener("session-deleted", (event) => {
     const data = JSON.parse(event.data);
     if (typeof data?.sessionId === "string") {
-      applyServerPromptState(data.sessionId, { busy: false });
+      applyServerPromptState(data.sessionId, { busy: false, paused: false });
       changesPanel?.forgetSession(data.sessionId);
       clearPendingWorkingDirectoryNote(data.sessionId);
       renderConversationControls();
@@ -10861,6 +10916,20 @@ function connectEvents() {
     renderConversationControls();
     renderConnectionStatus();
   });
+  source.addEventListener("session-pause-state", (event) => {
+    const data = JSON.parse(event.data);
+    if (typeof data?.sessionId !== "string") {
+      return;
+    }
+    const prompt = applyServerPromptState(data.sessionId, data);
+    const conversation = conversationState(data.sessionId, false);
+    if (conversation && prompt.paused) {
+      setStatus(prompt.busy ? "Pausing conversation..." : "Conversation paused", conversation);
+    } else if (conversation?.status === "Conversation paused") {
+      setStatus(prompt.busy ? "Copilot is working..." : "Ready", conversation);
+    }
+    renderPromptControls();
+  });
   source.addEventListener("session-prompt-complete", (event) => {
     const data = JSON.parse(event.data);
     if (
@@ -10872,7 +10941,7 @@ function connectEvents() {
     }
     const promptState = serverPromptStates.get(data.sessionId);
     if (!promptState?.promptId || promptState.promptId === data.promptId) {
-      applyServerPromptState(data.sessionId, { busy: false });
+      applyServerPromptState(data.sessionId, { busy: false, paused: data.paused });
     }
     renderSessionList();
     renderConversationControls();
@@ -11077,16 +11146,75 @@ elements.sidebarResizer.addEventListener("keydown", handleSidebarResizerKeydown)
 window.addEventListener("resize", () => {
   applySidebarWidth(preferredSidebarWidth);
 });
-const modelOptionsResizeObserver = new ResizeObserver(positionModelOptions);
-elements.modelOptions.addEventListener("beforetoggle", (event) => {
-  if (event.newState === "open") {
-    positionModelOptions();
-    modelOptionsResizeObserver.observe(elements.composer);
-    modelOptionsResizeObserver.observe(elements.composer.parentElement);
-  } else {
-    modelOptionsResizeObserver.disconnect();
-  }
-});
+for (const [trigger, popover] of [
+  [elements.modelOptionsButton, elements.modelOptions],
+  [elements.sessionUsageButton, elements.sessionUsageDetails],
+  [elements.usageButton, elements.usageSummary]
+]) {
+  const position = () => {
+    const { left, top } = trigger.getBoundingClientRect();
+    popover.style.setProperty("--popover-left", `${left}px`);
+    popover.style.setProperty("--popover-bottom", `${window.innerHeight - top + 6}px`);
+  };
+  const autofocus = popover.matches("[autofocus]") ? popover : popover.querySelector("[autofocus]");
+  let openedOnHover = false;
+  let hoverCloseTimer;
+  const scheduleHoverClose = () => {
+    if (!openedOnHover) {
+      return;
+    }
+    clearTimeout(hoverCloseTimer);
+    // Leave time to cross the gap between the button and the interactive popover.
+    hoverCloseTimer = setTimeout(() => {
+      if (!trigger.matches(":hover") && !popover.matches(":hover") && !popover.contains(document.activeElement)) {
+        popover.hidePopover();
+      }
+    }, 180);
+  };
+  trigger.addEventListener("pointerenter", (event) => {
+    if (event.pointerType !== "mouse") {
+      return;
+    }
+    clearTimeout(hoverCloseTimer);
+    if (!popover.matches(":popover-open")) {
+      openedOnHover = true;
+      // Hover must not move focus out of the prompt or another control.
+      autofocus?.removeAttribute("autofocus");
+      try {
+        popover.showPopover({ source: trigger });
+      } finally {
+        autofocus?.setAttribute("autofocus", "");
+      }
+    }
+  });
+  trigger.addEventListener("pointerleave", scheduleHoverClose);
+  trigger.addEventListener("click", (event) => {
+    if (openedOnHover) {
+      event.preventDefault();
+      openedOnHover = false;
+      clearTimeout(hoverCloseTimer);
+      autofocus?.focus({ preventScroll: true });
+    }
+  });
+  popover.addEventListener("pointerenter", () => clearTimeout(hoverCloseTimer));
+  popover.addEventListener("pointerleave", scheduleHoverClose);
+  popover.addEventListener("focusout", scheduleHoverClose);
+  const observer = new ResizeObserver(position);
+  popover.addEventListener("beforetoggle", (event) => {
+    if (event.newState === "open") {
+      position();
+      observer.observe(elements.composer);
+      observer.observe(elements.composer.parentElement);
+      observer.observe(elements.modelOptionsButton);
+      observer.observe(elements.sessionUsageButton);
+      observer.observe(elements.usageButton);
+    } else {
+      openedOnHover = false;
+      clearTimeout(hoverCloseTimer);
+      observer.disconnect();
+    }
+  });
+}
 elements.modelSelect.addEventListener("change", () => {
   void changeConfigOption("model", elements.modelSelect.value);
 });
@@ -11101,6 +11229,8 @@ elements.sessionLimitButton.addEventListener("click", () => {
   elements.sessionLimitInput.value = limit ?? "";
   elements.sessionLimitRemove.hidden = limit === null;
   elements.sessionLimitError.hidden = true;
+  elements.sessionUsageDetails.hidePopover();
+  elements.sessionUsageButton.focus();
   elements.sessionLimitDialog.showModal();
 });
 elements.sessionLimitForm.addEventListener("submit", (event) => {
@@ -11289,6 +11419,9 @@ elements.composer.addEventListener("drop", (event) => {
 });
 elements.composer.addEventListener("submit", (event) => {
   void sendPrompt(event);
+});
+elements.pause.addEventListener("click", () => {
+  void togglePromptPause();
 });
 elements.cancel.addEventListener("click", () => {
   void cancelPrompt();

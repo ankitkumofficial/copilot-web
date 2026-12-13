@@ -214,6 +214,8 @@ interface BusyPrompt {
   cancelController: AbortController;
   creditLimitCancellation?: Promise<string | undefined>;
   reloadingMcp: boolean;
+  dispatched?: boolean;
+  pauseOperation?: Promise<void>;
 }
 
 interface MissingNativeReply {
@@ -272,7 +274,7 @@ interface GitHubQuota {
 
 type SessionTitleOverrides = Map<string, string>;
 type SessionActivityCache = Map<string, string | null>;
-type SessionArchive = Map<string, string>;
+type SessionTimestamps = Map<string, string>;
 interface SessionBranch {
   parentSessionId: string;
   createdAt: string;
@@ -1038,7 +1040,7 @@ async function saveSessionActivity(
   await rename(temporaryPath, filePath);
 }
 
-async function loadSessionArchive(filePath: string): Promise<SessionArchive> {
+async function loadSessionTimestamps(filePath: string, label: string): Promise<SessionTimestamps> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
@@ -1047,28 +1049,28 @@ async function loadSessionArchive(filePath: string): Promise<SessionArchive> {
       return new Map();
     }
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Unable to read session archive at ${filePath}: ${message}`);
+    throw new Error(`Unable to read ${label} at ${filePath}: ${message}`);
   }
   if (!isRecord(parsed)) {
-    throw new Error(`Session archive at ${filePath} is not a JSON object`);
+    throw new Error(`${label} at ${filePath} is not a JSON object`);
   }
 
-  const archive: SessionArchive = new Map();
+  const timestamps: SessionTimestamps = new Map();
   for (const [sessionId, value] of Object.entries(parsed)) {
     if (!validSessionId(sessionId)) {
-      throw new Error(`Session archive at ${filePath} contains an invalid session id`);
+      throw new Error(`${label} at ${filePath} contains an invalid session id`);
     }
-    archive.set(
+    timestamps.set(
       sessionId,
       parsePersistedSessionActivity(value, filePath, sessionId)
     );
   }
-  return archive;
+  return timestamps;
 }
 
-async function saveSessionArchive(filePath: string, archive: SessionArchive): Promise<void> {
+async function saveSessionTimestamps(filePath: string, timestamps: SessionTimestamps): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const serialized = JSON.stringify(Object.fromEntries(archive), null, 2) + "\n";
+  const serialized = JSON.stringify(Object.fromEntries(timestamps), null, 2) + "\n";
   const temporaryPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   await writeFile(temporaryPath, serialized, "utf8");
   await rename(temporaryPath, filePath);
@@ -1724,6 +1726,7 @@ async function main(): Promise<void> {
     ".copilot-web",
     "session-archive.json"
   );
+  const sessionPausesPath = path.join(os.homedir(), ".copilot-web", "session-pauses.json");
   const sessionBranchesPath = path.join(
     os.homedir(),
     ".copilot-web",
@@ -1737,7 +1740,8 @@ async function main(): Promise<void> {
   const sessionTitleOverrides = await loadSessionTitleOverrides(sessionTitlesPath);
   const sessionUsageCache = await loadSessionUsage(sessionUsagePath);
   const sessionActivityCache = await loadSessionActivity(sessionActivityPath);
-  const sessionArchive = await loadSessionArchive(sessionArchivePath);
+  const sessionArchive = await loadSessionTimestamps(sessionArchivePath, "Session archive");
+  const sessionPauses = await loadSessionTimestamps(sessionPausesPath, "Session pauses");
   const sessionBranches = await loadSessionBranches(sessionBranchesPath);
   const dailyQuota = new DailyQuotaTracker(path.join(os.homedir(), ".copilot-web", "quota-daily.json"));
   const quotaSettingsPath = path.join(os.homedir(), ".copilot-web", "quota-settings.json");
@@ -1816,6 +1820,7 @@ async function main(): Promise<void> {
   const sessionUsageWrites = new SerialTaskQueue();
   const sessionActivityWrites = new SerialTaskQueue();
   const sessionArchiveWrites = new SerialTaskQueue();
+  const sessionPauseWrites = new SerialTaskQueue();
   const sessionBranchWrites = new SerialTaskQueue();
   const repositoryRecordWrites = new SerialTaskQueue();
   const gitIndexWrites = new SerialTaskQueue();
@@ -1823,6 +1828,16 @@ async function main(): Promise<void> {
   const replayingSessions = new Map<string, JsonObject[] | null>();
   const fallbackReplayTails = new Map<string, JsonObject[]>();
   const busySessions = new Map<string, BusyPrompt>();
+  const sessionPromptState = (sessionId: string) => {
+    const prompt = busySessions.get(sessionId);
+    return {
+      busy: prompt !== undefined,
+      ...(prompt ? { promptId: prompt.promptId } : {}),
+      paused: sessionPauses.has(sessionId),
+      pauseAvailable: prompt?.dispatched === true && !prompt.reloadingMcp &&
+        !prompt.cancelController.signal.aborted && prompt.pauseOperation === undefined
+    };
+  };
   const nativeMessageStates = new Map<string, NativeMessageCollection>();
   const nativeReplyRecoveries = new Map<string, NativeReplyRecovery>();
   const nativePipelineModes = new Map<string, boolean>();
@@ -2546,13 +2561,35 @@ async function main(): Promise<void> {
     } else {
       snapshot.set(sessionId, archivedAt);
     }
-    await saveSessionArchive(sessionArchivePath, snapshot);
+    await saveSessionTimestamps(sessionArchivePath, snapshot);
     if (archivedAt === undefined) {
       sessionArchive.delete(sessionId);
     } else {
       sessionArchive.set(sessionId, archivedAt);
     }
   });
+
+  const persistSessionPause = (sessionId: string, pausedAt: string | undefined): Promise<void> =>
+    sessionPauseWrites.enqueue(async () => {
+      if (sessionPauses.get(sessionId) === pausedAt) {
+        return;
+      }
+      const snapshot = new Map(sessionPauses);
+      if (pausedAt === undefined) {
+        snapshot.delete(sessionId);
+      } else {
+        snapshot.set(sessionId, pausedAt);
+      }
+      await saveSessionTimestamps(sessionPausesPath, snapshot);
+      if (pausedAt === undefined) {
+        sessionPauses.delete(sessionId);
+      } else {
+        sessionPauses.set(sessionId, pausedAt);
+      }
+      if (!deletedSessions.has(sessionId)) {
+        publish("session-pause-state", { sessionId, ...sessionPromptState(sessionId) }, sessionId);
+      }
+    });
 
   const persistSessionBranch = (
     sessionId: string,
@@ -2992,7 +3029,7 @@ async function main(): Promise<void> {
       }
       snapshot.delete(previousSessionId);
       snapshot.set(setup.sessionId, archivedAt);
-      await saveSessionArchive(sessionArchivePath, snapshot);
+      await saveSessionTimestamps(sessionArchivePath, snapshot);
       sessionArchive.delete(previousSessionId);
       sessionArchive.set(setup.sessionId, archivedAt);
     });
@@ -3531,14 +3568,12 @@ async function main(): Promise<void> {
           .map((session) => {
             const cachedSession = sessionCache.get(session.sessionId) ?? session;
             const context = acp.getSessionContext(session.sessionId);
-            const busyPrompt = busySessions.get(session.sessionId);
             const archivedAt = sessionArchive.get(session.sessionId);
             return {
               ...withSessionActivity(cachedSession),
               ...(archivedAt ? { archivedAt } : {}),
               ...(context ? { context } : {}),
-              busy: busyPrompt !== undefined,
-              ...(busyPrompt ? { promptId: busyPrompt.promptId } : {})
+              ...sessionPromptState(session.sessionId)
             };
           }),
         capabilities: browserCapabilities(),
@@ -3805,7 +3840,7 @@ async function main(): Promise<void> {
         sessionActivityCache.delete(sessionId);
         sessionUsageCache.delete(sessionId);
 
-        const cleanupLabels = ["session usage", "session activity", "custom titles", "attachments", "session archive", "repository records", "session branches"];
+        const cleanupLabels = ["session usage", "session activity", "custom titles", "attachments", "session archive", "repository records", "session branches", "session pause"];
         const cleanupResults = await Promise.allSettled([
           queueSessionUsageSave(),
           queueSessionActivitySave(),
@@ -3813,7 +3848,8 @@ async function main(): Promise<void> {
           attachmentStore.deleteSession(sessionId),
           persistSessionArchive(sessionId, undefined),
           persistRepositoryRecord(sessionId, undefined),
-          persistSessionBranch(sessionId, undefined)
+          persistSessionBranch(sessionId, undefined),
+          persistSessionPause(sessionId, undefined)
         ]);
         const persistenceWarnings: string[] = [];
         cleanupResults.forEach((result, index) => {
@@ -4191,8 +4227,7 @@ async function main(): Promise<void> {
           ...agentMetadata,
           models: setup.models,
           modes: setup.modes,
-          busy,
-          ...(busyPrompt ? { promptId: busyPrompt.promptId } : {}),
+          ...sessionPromptState(setup.sessionId),
           usage: sessionUsageView(setup.sessionId),
           replayUpdates: pagedDisplay?.replayUpdates ??
             [...(sessionReplayCache.get(setup.sessionId) ?? [])],
@@ -4232,17 +4267,16 @@ async function main(): Promise<void> {
     }
 
     if (request.method === "GET" && subroute === "status") {
-      const busyPrompt = busySessions.get(sessionId);
       jsonResponse(response, 200, {
         sessionId,
-        busy: busyPrompt !== undefined,
-        ...(busyPrompt ? { promptId: busyPrompt.promptId } : {})
+        ...sessionPromptState(sessionId)
       });
       return true;
     }
 
-    if (request.method === "POST" && subroute === "messages") {
+    if (request.method === "POST" && (subroute === "messages" || subroute === "resume")) {
       const body = await readJsonBody(request);
+      const resuming = subroute === "resume";
       const result = await runRequestOnce(request, body, async () => {
         for (let fork = tailForksInFlight.get(sessionId); fork; fork = tailForksInFlight.get(sessionId)) {
           await fork;
@@ -4252,6 +4286,13 @@ async function main(): Promise<void> {
         }
         if (busySessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is already processing a prompt");
+        }
+        const pausedAt = sessionPauses.get(sessionId);
+        if (resuming && pausedAt === undefined) {
+          throw new HttpError(409, "This conversation is not paused");
+        }
+        if (!resuming && pausedAt !== undefined) {
+          throw new HttpError(409, "Resume this conversation before sending another prompt", "session_paused");
         }
         if (hasReachedCreditLimit(sessionId)) {
           throw new HttpError(409, creditLimitReachedMessage, creditLimitReached);
@@ -4266,10 +4307,11 @@ async function main(): Promise<void> {
         if (busySessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is already processing a prompt");
         }
-        const nativeMcpReload = typeof body.text === "string" &&
+        const reconnect = !resuming && body.reconnect === true;
+        const nativeMcpReload = !resuming && typeof body.text === "string" &&
           body.text.trim() === "/mcp reload";
         if (
-          body.reconnect === true &&
+          reconnect &&
           (!nativeMcpReload || (Array.isArray(body.attachments) && body.attachments.length > 0))
         ) {
           throw new HttpError(
@@ -4277,7 +4319,7 @@ async function main(): Promise<void> {
             "reconnect can only be used with /mcp reload and no attachments"
           );
         }
-        const reloadMcp = body.reconnect === true || nativeMcpReload;
+        const reloadMcp = reconnect || nativeMcpReload;
         if ([...busySessions.values()].some((prompt) => prompt.reloadingMcp)) {
           throw new HttpError(409, "MCP connections are currently reloading");
         }
@@ -4306,7 +4348,9 @@ async function main(): Promise<void> {
           const context = acp.getSessionContext(sessionId) ?? "default";
           await acp.start(context);
           const { prompt, storedAttachments } = parsePrompt(
-            body,
+            resuming ? {
+              text: "I paused the previous task. Please resume it from where you left off. Check what already completed before repeating any actions."
+            } : body,
             acp.getCapabilities(context)
           );
           if (storedAttachments.length > 0) {
@@ -4342,7 +4386,7 @@ async function main(): Promise<void> {
           }
           retainReplay(sessionId, replay);
           touchSessionActivity(sessionId);
-          if (body.reconnect === true && !busyPrompt.cancelController.signal.aborted) {
+          if (reconnect && !busyPrompt.cancelController.signal.aborted) {
             stopReason = await withSessionOperation(sessionId, () => (
               acp.reloadMcpServers(session, busyPrompt.cancelController.signal)
             ));
@@ -4350,8 +4394,19 @@ async function main(): Promise<void> {
           }
           if (busyPrompt.cancelController.signal.aborted) {
             stopReason = "cancelled";
-          } else if (body.reconnect !== true) {
-            stopReason = await acp.prompt(session, prompt, busyPrompt.cancelController.signal);
+          } else if (!reconnect) {
+            if (resuming) {
+              await persistSessionPause(sessionId, undefined);
+            }
+            stopReason = await acp.prompt(session, prompt, busyPrompt.cancelController.signal, () => {
+              // Keep Pause unavailable until Copilot has the original request in its conversation.
+              busyPrompt.dispatched = true;
+              publish("session-pause-state", { sessionId, ...sessionPromptState(sessionId) }, sessionId);
+            });
+          }
+          if (busyPrompt.pauseOperation) {
+            await busyPrompt.pauseOperation;
+            stopReason = "paused";
           }
           if (busyPrompt.creditLimitCancellation) {
             const cancelError = await busyPrompt.creditLimitCancellation;
@@ -4364,6 +4419,9 @@ async function main(): Promise<void> {
           return stopReason === undefined ? {} : { stopReason };
         } catch (error) {
           errorMessage = error instanceof Error ? error.message : String(error);
+          if (resuming && !busyPrompt.dispatched && !busyPrompt.cancelController.signal.aborted) {
+            await persistSessionPause(sessionId, pausedAt);
+          }
           throw error;
         } finally {
           if (busySessions.get(sessionId)?.promptId === promptId) {
@@ -4418,7 +4476,8 @@ async function main(): Promise<void> {
           touchSessionActivity(sessionId);
           const completion: JsonObject = {
             sessionId,
-            promptId
+            promptId,
+            paused: sessionPauses.has(sessionId)
           };
           if (stopReason !== undefined) {
             completion.stopReason = stopReason;
@@ -4430,6 +4489,36 @@ async function main(): Promise<void> {
         }
       });
       jsonResponse(response, 200, result);
+      return true;
+    }
+
+    if (request.method === "POST" && subroute === "pause") {
+      const body = await readJsonBody(request);
+      const promptId = parseOptionalPromptId(body.promptId, "Prompt id");
+      const prompt = busySessions.get(sessionId);
+      if (!promptId || !prompt || prompt.promptId !== promptId || !sessionPromptState(sessionId).pauseAvailable) {
+        throw new HttpError(409, "There is no matching Copilot prompt available to pause");
+      }
+      prompt.pauseOperation = withSessionOperation(sessionId, async () => {
+        await persistSessionPause(sessionId, new Date().toISOString());
+        prompt.cancelController.abort();
+        try {
+          await acp.cancel(sessionId);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new HttpError(502, `The pause was saved, but Copilot could not be interrupted: ${reason}`);
+        }
+      });
+      try {
+        await prompt.pauseOperation;
+      } catch (error) {
+        if (!sessionPauses.has(sessionId)) {
+          delete prompt.pauseOperation;
+          publish("session-pause-state", { sessionId, ...sessionPromptState(sessionId) }, sessionId);
+        }
+        throw error;
+      }
+      jsonResponse(response, 202, { sessionId, ...sessionPromptState(sessionId) });
       return true;
     }
 
@@ -4445,6 +4534,9 @@ async function main(): Promise<void> {
       if (!promptMatches) {
         jsonResponse(response, 202, { cancelled: false });
         return true;
+      }
+      if (busyPrompt.pauseOperation) {
+        throw new HttpError(409, "This prompt is already pausing");
       }
       busyPrompt.cancelController.abort();
       await withSessionOperation(sessionId, () => acp.cancel(sessionId));
@@ -4684,7 +4776,8 @@ async function main(): Promise<void> {
         await Promise.all([
           sessionTitleWrites.flush(),
           sessionUsageWrites.flush(),
-          sessionActivityWrites.flush()
+          sessionActivityWrites.flush(),
+          sessionPauseWrites.flush()
         ]);
       }
     }

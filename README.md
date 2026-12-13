@@ -140,19 +140,28 @@ remote service.
   the new prompt is submitted as soon as cancellation completes.
 - Queue multiple prompts while an interruption is in progress; they are sent
   sequentially.
-- Show cumulative conversation AI-credit usage when the Copilot CLI exposes it
-  through ACP.
-- Keep the model selector visible. **Model options** groups Context window and
-  Reasoning effort and shows the current values in the composer. **Limit**
-  sets an optional per-conversation limit of at least 30 AI credits. Set it
+- Use **Pause** between the microphone and the red **Cancel** button to ask
+  Copilot to stop the active turn and save the conversation as paused. **Resume**
+  reopens the task with an explicit continuation prompt in the same conversation,
+  even after a Copilot Web restart. This keeps the conversation and partial work,
+  but does not freeze or resume an individual tool process. **Cancel** stops the
+  current turn without saving a resumption state.
+- The **Session** button (coins icon) shows conversation AI credits used whenever
+  the Copilot CLI reports them through ACP, alongside the credit limit if set.
+- The composer shows the active model, context window, and reasoning effort in
+  one **Model settings** button. On narrow screens the button shows just the
+  model name. Hover or activate the button to access all three settings.
+- Hover or activate **Session** for credit and context details, or to set an
+  optional per-conversation limit of at least 30 AI credits. Set it
   before the first prompt or change it when the conversation is idle. After the
   conversation starts, the limit survives page reloads and server restarts.
   Copilot Web requests cancellation when reported usage reaches the limit and
-  rejects new prompts until the limit is raised or removed. The button keeps
-  showing the configured amount and adds a red warning when reached. Enforcement
+  rejects new prompts until the limit is raised or removed. The session button
+  shows a warning when the limit is reached and shows the context percentage
+  when the context window is at least 90% full. Enforcement
   depends on ACP usage reporting and does not constrain other clients or work
-  already in flight. Usage metrics wrap below the model settings when space is
-  tight.
+  already in flight.
+- Hover or activate **Quota** (pie chart icon) to see account quota details.
 
   **TODO:** When Copilot CLI exposes native session credit limits over ACP,
   delegate enforcement to the CLI instead of having Copilot Web monitor usage
@@ -693,14 +702,14 @@ session's AI-credit usage. Quota is retrieved with the authenticated GitHub CLI 
 startup and refreshed whenever an AI-credit usage update arrives. If `gh` cannot
 retrieve quota, the composer shows a warning in place of the numbers.
 
-Quota is shown in compact form (for example `19.02K / 30K`) followed by the
-credits used today. Today's usage is derived from successive quota readings and
+The quota button shows the percentage used (for example `63%`).
+Today's usage is derived from successive quota readings and
 stored in `~/.copilot-web/quota-daily.json`. Each local day starts at its first
 reading, which shows `+0`; later readings add the increase since the previous
 reading. Usage before that first reading, including overnight usage, is not
 counted.
 
-Hover the quota for a table of used, budget, and left AIC for the account overall,
+Hover or activate the quota button for a table of used, budget, and left AIC for the account overall,
 today, and to date. Working days are
 Monday to Friday minus the days off you select on the calendar under More actions
 → Days off. The daily budget is the monthly allowance divided by those working days.
