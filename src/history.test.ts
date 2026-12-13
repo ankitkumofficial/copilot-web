@@ -6,8 +6,10 @@ import test from "node:test";
 
 import {
   applyNativeMessageEvent,
+  branchPointAfterReply,
   CopilotHistoryReader,
   createNativeMessageCollection,
+  forkMarkerIndex,
   HistoryCursorExpiredError,
   HistoryPager,
   historyPageMaximumBytes,
@@ -17,6 +19,7 @@ import {
   mergePagedHistoryReplayUpdates,
   nativeMessagesFromEvents,
   readAllPersistedEvents,
+  sessionUsageTotals,
   type NativeMessage
 } from "./history.js";
 import { isRecord, type JsonObject } from "./acp.js";
@@ -151,6 +154,76 @@ test("starts the persisted-history reader through the SDK's spawned stdio runtim
         observability: { logLevel: "error" }
       }
     );
+  } finally {
+    await reader.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const forkingSdk = `
+export const RuntimeConnection = { forStdio: (options) => options };
+
+export class CopilotClient {
+  async start() {}
+
+  get rpc() {
+    return {
+      sessions: {
+        readPersistedEvents: async () => ({ events: [], cursor: "", cursorStatus: "ok", hasMore: false }),
+        fork: async (request) => {
+          globalThis.historyForkRequests = [...(globalThis.historyForkRequests ?? []), request];
+          return { sessionId: "session-branch", name: request.name };
+        }
+      }
+    };
+  }
+
+  async stop() {}
+}
+`;
+
+test("forks persisted conversations through the SDK when it exposes sessions.fork", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-web-history-fork-"));
+  const sdkPath = path.join(directory, "index.mjs");
+  await writeFile(sdkPath, forkingSdk);
+  const reader = new CopilotHistoryReader({
+    sdkPath,
+    command: "copilot",
+    cwd: directory,
+    allowAll: false
+  });
+  try {
+    await reader.initialize();
+    assert.equal(reader.branchingAvailable, true);
+    assert.deepEqual(
+      await reader.forkSession({ sessionId: "session-1", toEventId: "event-usage", name: "Branch of Login" }),
+      { sessionId: "session-branch", name: "Branch of Login" }
+    );
+    assert.deepEqual(
+      (globalThis as unknown as { historyForkRequests: unknown }).historyForkRequests,
+      [{ sessionId: "session-1", toEventId: "event-usage", name: "Branch of Login" }]
+    );
+  } finally {
+    await reader.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("reports conversation branching as unavailable when the SDK lacks sessions.fork", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-web-history-no-fork-"));
+  const sdkPath = path.join(directory, "index.mjs");
+  await writeFile(sdkPath, spawnedStdioSdk);
+  const reader = new CopilotHistoryReader({
+    sdkPath,
+    command: "copilot",
+    cwd: directory,
+    allowAll: false
+  });
+  try {
+    await reader.initialize();
+    assert.equal(reader.available, true);
+    assert.equal(reader.branchingAvailable, false);
+    await assert.rejects(reader.forkSession({ sessionId: "session-1" }), /does not expose sessions\.fork/);
   } finally {
     await reader.stop();
     await rm(directory, { recursive: true, force: true });
@@ -1007,4 +1080,77 @@ test("budgets UTF-8 text and attachment data instead of only counting messages",
   const attachmentPage = await attachments.pager.read("session-1");
   assert.equal(attachmentPage.events.length, 1);
   assert.deepEqual(attachmentPage.events, attachments.events.slice(-1));
+});
+
+const branchingConversation: JsonObject[] = [
+  { id: "event-user", type: "user.message", data: { messageId: "message-user", content: "Question" } },
+  { id: "event-turn-1", type: "assistant.turn_start", data: { turnId: "turn-1" } },
+  {
+    id: "event-tool-reply",
+    type: "assistant.message",
+    data: { messageId: "message-tool", content: "Checking", toolRequests: [{ toolCallId: "call-1" }] }
+  },
+  { id: "event-tool-done", type: "tool.execution_complete", data: { toolCallId: "call-1" } },
+  { id: "event-turn-1-end", type: "assistant.turn_end", data: { turnId: "turn-1" } },
+  { id: "event-turn-2", type: "assistant.turn_start", data: { turnId: "turn-2" } },
+  { id: "event-final", type: "assistant.message", data: { messageId: "message-final", content: "Answer" } },
+  { id: "event-turn-2-end", type: "assistant.turn_end", data: { turnId: "turn-2" } },
+  { id: "event-usage", type: "session.usage_checkpoint", data: {} }
+];
+
+test("branches after the end of a final reply's turn", () => {
+  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-final"), {
+    ok: true,
+    toEventId: "event-usage"
+  });
+  assert.deepEqual(branchPointAfterReply(branchingConversation.slice(0, 8), "message-final"), { ok: true });
+});
+
+test("refuses replies that requested tools, were not persisted, or whose turn has not ended", () => {
+  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-tool"), {
+    ok: false,
+    reason: "tool-calls"
+  });
+  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-unknown"), {
+    ok: false,
+    reason: "missing"
+  });
+  const unfinished = [
+    ...branchingConversation.slice(0, 7),
+    { id: "event-subagent-end", type: "assistant.turn_end", data: { turnId: "turn-2", parentToolCallId: "call-9" } }
+  ];
+  assert.deepEqual(branchPointAfterReply(unfinished, "message-final"), { ok: false, reason: "unfinished" });
+});
+
+test("totals persisted usage by restating each checkpoint and adding each call's record", () => {
+  const record = (amount: number): JsonObject => ({
+    type: "session.usage_record",
+    data: { usage: { copilotUsage: { totalNanoAiu: amount } } }
+  });
+  const checkpoint = (amount: number): JsonObject => ({
+    type: "session.usage_checkpoint",
+    data: { totalNanoAiu: amount }
+  });
+  assert.deepEqual(sessionUsageTotals([]), { totalNanoAiu: null, limitNano: null });
+  assert.deepEqual(
+    sessionUsageTotals([record(1e9), record(2e9), checkpoint(3e9), record(0.5e9)]),
+    { totalNanoAiu: 3.5e9, limitNano: null }
+  );
+  assert.equal(sessionUsageTotals([record(1e9), checkpoint(4e9)]).totalNanoAiu, 4e9);
+});
+
+test("finds the history a fork copied and reads the session limit from it", () => {
+  const copied: JsonObject[] = [
+    { type: "session.session_limits_changed", data: { sessionLimits: { maxAiCredits: 5 } } },
+    { type: "session.usage_checkpoint", data: { totalNanoAiu: 1.5e9 } }
+  ];
+  const forked = [
+    ...copied,
+    { type: "session.info", data: { infoType: "fork", message: "Forked" } },
+    { type: "session.usage_record", data: { usage: { copilotUsage: { totalNanoAiu: 1e9 } } } }
+  ];
+  const marker = forkMarkerIndex(forked);
+  assert.equal(marker, copied.length);
+  assert.deepEqual(sessionUsageTotals(forked.slice(0, marker)), { totalNanoAiu: 1.5e9, limitNano: 5e9 });
+  assert.equal(forkMarkerIndex(copied), -1);
 });

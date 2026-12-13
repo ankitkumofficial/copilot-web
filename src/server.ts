@@ -37,8 +37,10 @@ import {
 import { readRepositoryAgentMetadata } from "./agent-hints.js";
 import {
   applyNativeMessageEvent,
+  branchPointAfterReply,
   CopilotHistoryReader,
   createNativeMessageCollection,
+  forkMarkerIndex,
   HistoryCursorExpiredError,
   HistoryPager,
   historyPageMaximumBytes,
@@ -49,6 +51,7 @@ import {
   mergePagedHistoryReplayUpdates,
   mergeNativeMessages,
   nativeMessagesFromEvents,
+  sessionUsageTotals,
   thoughtChunkText,
   type HistoryPage,
   type NativeMessage,
@@ -227,6 +230,27 @@ interface GitHubQuota {
 type SessionTitleOverrides = Map<string, string>;
 type SessionActivityCache = Map<string, string | null>;
 type SessionArchive = Map<string, string>;
+interface SessionBranch {
+  parentSessionId: string;
+  createdAt: string;
+  // Credits the copied history already carried. Absent for branches recorded before this was tracked.
+  inheritedNanoAiu?: number;
+}
+type SessionBranches = Map<string, SessionBranch>;
+
+function branchOfView(branch: SessionBranch): NonNullable<SessionInfo["branchOf"]> {
+  return {
+    sessionId: branch.parentSessionId,
+    createdAt: branch.createdAt,
+    ...(branch.inheritedNanoAiu === undefined ? {} : { inheritedNanoAiu: branch.inheritedNanoAiu })
+  };
+}
+
+const branchUsageEventTypes = new Set([
+  "assistant.usage",
+  "session.usage_checkpoint",
+  "session.session_limits_changed"
+]);
 
 class HttpError extends Error {
   public readonly status: number;
@@ -1002,6 +1026,68 @@ async function saveSessionArchive(filePath: string, archive: SessionArchive): Pr
   await rename(temporaryPath, filePath);
 }
 
+async function loadSessionBranches(filePath: string): Promise<SessionBranches> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return new Map();
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Unable to read session branches at ${filePath}: ${message}`);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(`Session branches at ${filePath} are not a JSON object`);
+  }
+
+  const branches: SessionBranches = new Map();
+  for (const [sessionId, value] of Object.entries(parsed)) {
+    if (
+      !validSessionId(sessionId) ||
+      !isRecord(value) ||
+      typeof value.parentSessionId !== "string" ||
+      !validSessionId(value.parentSessionId) ||
+      typeof value.createdAt !== "string" ||
+      !Number.isFinite(timestampValue(value.createdAt)) ||
+      (value.inheritedNanoAiu !== undefined &&
+        (typeof value.inheritedNanoAiu !== "number" ||
+          !Number.isFinite(value.inheritedNanoAiu) ||
+          value.inheritedNanoAiu < 0))
+    ) {
+      throw new Error(`Session branches at ${filePath} contain an invalid entry`);
+    }
+    branches.set(sessionId, {
+      parentSessionId: value.parentSessionId,
+      createdAt: value.createdAt,
+      ...(typeof value.inheritedNanoAiu === "number" ? { inheritedNanoAiu: value.inheritedNanoAiu } : {})
+    });
+  }
+  return branches;
+}
+
+async function saveSessionBranches(filePath: string, branches: SessionBranches): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const serialized = JSON.stringify(Object.fromEntries(branches), null, 2) + "\n";
+  const temporaryPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  await writeFile(temporaryPath, serialized, "utf8");
+  await rename(temporaryPath, filePath);
+}
+
+const branchRefusalMessages = {
+  missing: "This reply is not saved yet. Try again in a moment.",
+  "tool-calls": "Only a final Copilot reply can start a separate conversation.",
+  unfinished: "Wait for this reply to finish before starting a separate conversation.",
+  untracked: "This reply's history cannot be branched."
+} as const;
+
+function branchTitle(title: string): string {
+  const name = `Branch of ${normalizeSessionTitle(title)}`;
+  return name.length > maximumSessionTitleLength
+    ? `${name.slice(0, maximumSessionTitleLength - 1)}…`
+    : name;
+}
+
 const repositoryRecordFields = ["choice", "automaticRoot", "suggestedRoot", "followRoot"] as const;
 type RepositoryRecord = Partial<Record<(typeof repositoryRecordFields)[number], string | null>>;
 type RepositoryRecords = Map<string, RepositoryRecord>;
@@ -1539,6 +1625,11 @@ async function main(): Promise<void> {
     ".copilot-web",
     "session-archive.json"
   );
+  const sessionBranchesPath = path.join(
+    os.homedir(),
+    ".copilot-web",
+    "session-branches.json"
+  );
   const sessionPreferencesPath = path.join(
     os.homedir(),
     ".copilot-web",
@@ -1548,6 +1639,7 @@ async function main(): Promise<void> {
   const sessionUsageCache = await loadSessionUsage(sessionUsagePath);
   const sessionActivityCache = await loadSessionActivity(sessionActivityPath);
   const sessionArchive = await loadSessionArchive(sessionArchivePath);
+  const sessionBranches = await loadSessionBranches(sessionBranchesPath);
   const repositoryRecordsPath = path.join(os.homedir(), ".copilot-web", "repository-records.json");
   const repositoryRecords = await loadRepositoryRecords(repositoryRecordsPath);
   const attachmentStore = new AttachmentStore(
@@ -1620,6 +1712,7 @@ async function main(): Promise<void> {
   const sessionUsageWrites = new SerialTaskQueue();
   const sessionActivityWrites = new SerialTaskQueue();
   const sessionArchiveWrites = new SerialTaskQueue();
+  const sessionBranchWrites = new SerialTaskQueue();
   const repositoryRecordWrites = new SerialTaskQueue();
   const gitIndexWrites = new SerialTaskQueue();
   const filePreviewWrites = new SerialTaskQueue();
@@ -1633,6 +1726,7 @@ async function main(): Promise<void> {
   const pagedHistoryReplayBuffers = new Map<string, Set<PagedHistoryReplayBuffer>>();
   const deletingSessions = new Set<string>();
   const deletedSessions = new Set<string>();
+  const branchesInFlight = new Set<string>();
   const activeSessionOperations = new Map<string, number>();
   const configuringSessions = new Map<string, number>();
   const sessionOperationWaiters = new Map<string, Set<() => void>>();
@@ -2224,6 +2318,27 @@ async function main(): Promise<void> {
     }
   });
 
+  const persistSessionBranch = (
+    sessionId: string,
+    branch: SessionBranch | undefined
+  ): Promise<void> => sessionBranchWrites.enqueue(async () => {
+    if (branch === undefined && !sessionBranches.has(sessionId)) {
+      return;
+    }
+    const snapshot = new Map(sessionBranches);
+    if (branch === undefined) {
+      snapshot.delete(sessionId);
+    } else {
+      snapshot.set(sessionId, branch);
+    }
+    await saveSessionBranches(sessionBranchesPath, snapshot);
+    if (branch === undefined) {
+      sessionBranches.delete(sessionId);
+    } else {
+      sessionBranches.set(sessionId, branch);
+    }
+  });
+
   const persistRepositoryRecord = (
     sessionId: string,
     record: RepositoryRecord | undefined
@@ -2367,11 +2482,15 @@ async function main(): Promise<void> {
       const customTitle = sessionTitleOverrides.get(session.sessionId);
       const recorded = recordedDirectory(session.sessionId);
       const listed = recorded === undefined || recorded === session.cwd ? session : { ...session, cwd: recorded };
+      const titled = customTitle === undefined
+        ? listed
+        : { ...listed, title: customTitle, customTitle };
+      const branch = sessionBranches.get(session.sessionId);
       sessionCache.set(
         session.sessionId,
-        customTitle === undefined
-          ? listed
-          : { ...listed, title: customTitle, customTitle }
+        branch === undefined
+          ? titled
+          : { ...titled, branchOf: branchOfView(branch) }
       );
     }
     if (activityChanged) {
@@ -2407,6 +2526,97 @@ async function main(): Promise<void> {
       throw new HttpError(404, "Conversation not found");
     }
     return session;
+  };
+
+  // A branch's own spend is the CLI's running total minus the credits its copied history already carried.
+  const sessionUsageView = (sessionId: string): JsonObject | null => {
+    const usage = sessionUsageCache.get(sessionId);
+    const branch = sessionBranches.get(sessionId);
+    if (branch === undefined) {
+      return usage === undefined ? null : { aicNano: usage.aicNano, aicLimit: usage.aicLimit };
+    }
+    const inheritedNanoAiu = branch.inheritedNanoAiu ?? 0;
+    const sessionNanoAiu = usage?.aicNano ?? null;
+    return {
+      aicNano: sessionNanoAiu === null ? null : Math.max(0, sessionNanoAiu - inheritedNanoAiu),
+      aicLimit: usage?.aicLimit ?? null,
+      sessionAicNano: sessionNanoAiu,
+      inheritedAicNano: inheritedNanoAiu
+    };
+  };
+
+  // Forks the source at the end of the chosen reply's turn, then gives the branch the source's local state.
+  const createSessionBranch = async (source: SessionInfo, messageId: string) => {
+    const detail = (error: unknown): string => error instanceof Error ? error.message : String(error);
+    const events = await copilotHistory.readEvents(source.sessionId, () => true).catch((error: unknown) => {
+      throw new HttpError(502, `Unable to read conversation history: ${detail(error)}`);
+    });
+    const point = branchPointAfterReply(events, messageId);
+    if (!point.ok) {
+      throw new HttpError(409, branchRefusalMessages[point.reason]);
+    }
+    const name = branchTitle(source.title ?? "Conversation");
+    const boundaryIndex = point.toEventId === undefined
+      ? events.length
+      : events.findIndex((event) => event.id === point.toEventId);
+    if (boundaryIndex < 0) {
+      throw new HttpError(409, branchRefusalMessages.untracked);
+    }
+    // The CLI carries this total into the branch, so the branch's own spend is measured from it.
+    const copiedUsage = sessionUsageTotals(events.slice(0, boundaryIndex));
+    const inheritedNanoAiu = copiedUsage.totalNanoAiu ?? 0;
+    const fork = await copilotHistory.forkSession({
+      sessionId: source.sessionId,
+      ...(point.toEventId === undefined ? {} : { toEventId: point.toEventId }),
+      name
+    }).catch((error: unknown) => {
+      throw new HttpError(502, `Unable to create the conversation branch: ${detail(error)}`);
+    });
+    const branchId = fork.sessionId;
+    if (!validSessionId(branchId) || branchId === source.sessionId) {
+      throw new HttpError(502, "Copilot returned an invalid conversation branch id");
+    }
+
+    const createdAt = new Date().toISOString();
+    const persistenceWarnings: string[] = [];
+    const copyState = (label: string, copy: () => Promise<void>): Promise<void> => copy().catch((error: unknown) => {
+      persistenceWarnings.push(`${label}: ${detail(error)}`);
+    });
+    await copyState("attachments", () => attachmentStore.copySession(source.sessionId, branchId));
+    const record = repositoryRecords.get(source.sessionId);
+    if (record !== undefined) {
+      await copyState("repository records", () => persistRepositoryRecord(branchId, { ...record }));
+    }
+    acp.copySessionPreferences(source.sessionId, branchId);
+    const branch: SessionBranch = { parentSessionId: source.sessionId, createdAt, inheritedNanoAiu };
+    await copyState("session branches", () => persistSessionBranch(branchId, branch));
+    sessionUsageCache.set(branchId, { aicNano: copiedUsage.totalNanoAiu, aicLimit: copiedUsage.limitNano });
+    await copyState("session usage", () => queueSessionUsageSave());
+
+    const branchSession: SessionInfo = {
+      sessionId: branchId,
+      cwd: source.cwd,
+      title: fork.name ?? name,
+      branchOf: branchOfView(branch)
+    };
+    deletedSessions.delete(branchId);
+    sessionCache.set(branchId, branchSession);
+    sessionActivityCache.set(branchId, createdAt);
+    nativePipelineModes.set(branchId, copilotHistory.available);
+    completeLiveHistories.add(branchId);
+    void queueSessionActivitySave().catch(() => {});
+    const sessionView = {
+      ...branchSession,
+      lastActivityAt: createdAt
+    };
+    publish("session-created", {
+      ...sessionView,
+      nativeMessageHistoryAvailable: copilotHistory.available
+    }, branchId);
+    return {
+      session: sessionView,
+      ...(persistenceWarnings.length > 0 ? { persistenceWarnings } : {})
+    };
   };
 
   const replaceEmptySession = async (
@@ -2620,6 +2830,9 @@ async function main(): Promise<void> {
       if (updateSessionUsage(usage, event.params)) {
         sessionUsageCache.set(sessionId, usage);
         void queueSessionUsageSave().catch(() => {});
+        if (sessionBranches.has(sessionId)) {
+          publish("session-usage", { sessionId, usage: sessionUsageView(sessionId) }, sessionId);
+        }
       }
     }
     if (isNativeMessageEvent(event.params)) {
@@ -2685,6 +2898,10 @@ async function main(): Promise<void> {
     }
     // ACP thought chunks drive the Reasoning panel; the raw native reasoning events are redundant.
     if (event.params.type === "assistant.reasoning_delta" || event.params.type === "assistant.reasoning") {
+      return;
+    }
+    // A branch's usage reaches the browser only as session-usage, net of the history it inherited.
+    if (sessionId && sessionBranches.has(sessionId) && branchUsageEventTypes.has(String(event.params.type))) {
       return;
     }
     publish("session-event", event.params, sessionId);
@@ -2961,8 +3178,11 @@ async function main(): Promise<void> {
       const sessions = await acp.listSessions();
       const listed = new Set(sessions.map((session) => session.sessionId));
       for (const session of sessionCache.values()) {
-        // The listing connection may not see a new session's persisted index yet.
-        if (acp.getSessionContext(session.sessionId) && !listed.has(session.sessionId)) {
+        // The listing connection may not see a new session's persisted index yet; a branch is known from its lineage.
+        if (
+          (acp.getSessionContext(session.sessionId) || sessionBranches.has(session.sessionId)) &&
+          !listed.has(session.sessionId)
+        ) {
           sessions.push(session);
         }
       }
@@ -2990,6 +3210,7 @@ async function main(): Promise<void> {
         capabilities: browserCapabilities(),
         contexts: contextOptions,
         nativeMessageHistoryAvailable: copilotHistory.available,
+        branchingAvailable: copilotHistory.branchingAvailable,
         newSessionDefaults
       });
       return true;
@@ -3233,14 +3454,15 @@ async function main(): Promise<void> {
         sessionActivityCache.delete(sessionId);
         sessionUsageCache.delete(sessionId);
 
-        const cleanupLabels = ["session usage", "session activity", "custom titles", "attachments", "session archive", "repository records"];
+        const cleanupLabels = ["session usage", "session activity", "custom titles", "attachments", "session archive", "repository records", "session branches"];
         const cleanupResults = await Promise.allSettled([
           queueSessionUsageSave(),
           queueSessionActivitySave(),
           persistSessionTitleOverride(sessionId, undefined, false, true),
           attachmentStore.deleteSession(sessionId),
           persistSessionArchive(sessionId, undefined),
-          persistRepositoryRecord(sessionId, undefined)
+          persistRepositoryRecord(sessionId, undefined),
+          persistSessionBranch(sessionId, undefined)
         ]);
         const persistenceWarnings: string[] = [];
         cleanupResults.forEach((result, index) => {
@@ -3315,6 +3537,32 @@ async function main(): Promise<void> {
         session: renamedSession,
         title
       });
+      return true;
+    }
+
+    if (request.method === "POST" && subroute === "branch") {
+      const body = await readJsonBody(request);
+      const messageId = body.messageId;
+      if (typeof messageId !== "string" || messageId.length === 0 || messageId.length > 200) {
+        throw new HttpError(400, "Reply id must be a non-empty string");
+      }
+      if (!copilotHistory.branchingAvailable) {
+        throw new HttpError(409, "This Copilot CLI does not support branching conversations");
+      }
+      if (busySessions.has(sessionId)) {
+        throw new HttpError(409, "Wait for Copilot to finish before branching this conversation");
+      }
+      const inFlightKey = `${sessionId}\n${messageId}`;
+      if (branchesInFlight.has(inFlightKey)) {
+        throw new HttpError(409, "This reply is already being branched");
+      }
+      branchesInFlight.add(inFlightKey);
+      try {
+        const result = await withSessionOperation(sessionId, () => createSessionBranch(session, messageId));
+        jsonResponse(response, 201, result);
+      } finally {
+        branchesInFlight.delete(inFlightKey);
+      }
       return true;
     }
 
@@ -3600,7 +3848,7 @@ async function main(): Promise<void> {
           modes: setup.modes,
           busy,
           ...(busyPrompt ? { promptId: busyPrompt.promptId } : {}),
-          usage: sessionUsageCache.get(setup.sessionId) ?? null,
+          usage: sessionUsageView(setup.sessionId),
           replayUpdates: pagedDisplay?.replayUpdates ??
             [...(sessionReplayCache.get(setup.sessionId) ?? [])],
           nativeMessagesActive,
@@ -4048,6 +4296,31 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => {
     void shutdown("SIGTERM").finally(() => process.exit(0));
   });
+
+  // Branches recorded before their inherited usage was tracked take it from their own copied history, once.
+  if (copilotHistory.available) {
+    let backfilled = false;
+    for (const [branchId, branch] of sessionBranches) {
+      if (branch.inheritedNanoAiu !== undefined) {
+        continue;
+      }
+      try {
+        const events = await copilotHistory.readEvents(branchId, () => true);
+        const marker = forkMarkerIndex(events);
+        const inheritedNanoAiu = sessionUsageTotals(marker < 0 ? events : events.slice(0, marker)).totalNanoAiu ?? 0;
+        const whole = sessionUsageTotals(events);
+        await persistSessionBranch(branchId, { ...branch, inheritedNanoAiu });
+        sessionUsageCache.set(branchId, { aicNano: whole.totalNanoAiu, aicLimit: whole.limitNano });
+        backfilled = true;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[server] Unable to backfill usage for branch ${branchId}: ${message}`);
+      }
+    }
+    if (backfilled) {
+      await queueSessionUsageSave().catch(() => {});
+    }
+  }
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

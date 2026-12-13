@@ -58,12 +58,24 @@ export interface NativeMessageCollection {
   order: string[];
 }
 
+export interface SessionsForkRequest {
+  sessionId: string;
+  toEventId?: string;
+  name?: string;
+}
+
+export interface SessionForkResult {
+  sessionId: string;
+  name?: string;
+}
+
 interface CopilotSdkClient {
   start(): Promise<void>;
   stop(): Promise<void>;
   rpc?: {
     sessions?: {
       readPersistedEvents?: PersistedEventsPageReader;
+      fork?: (request: SessionsForkRequest) => Promise<unknown>;
     };
     models?: {
       list?(params: Record<string, never>): Promise<unknown>;
@@ -173,6 +185,16 @@ function parsePersistedEventsPage(value: unknown): PersistedEventsPage {
     cursorStatus: value.cursorStatus,
     events: value.events,
     hasMore: value.hasMore
+  };
+}
+
+function parseSessionForkResult(value: unknown): SessionForkResult {
+  if (!isRecord(value) || typeof value.sessionId !== "string" || value.sessionId.length === 0) {
+    throw new Error("Copilot returned an invalid session fork response");
+  }
+  return {
+    sessionId: value.sessionId,
+    ...(typeof value.name === "string" ? { name: value.name } : {})
   };
 }
 
@@ -783,12 +805,17 @@ export async function readAllPersistedEvents(
 export class CopilotHistoryReader {
   private client: CopilotSdkClient | undefined;
   private ready = false;
+  private forkSupported = false;
   private failure: string | undefined;
 
   public constructor(private readonly options: CopilotHistoryReaderOptions) {}
 
   public get available(): boolean {
     return this.ready;
+  }
+
+  public get branchingAvailable(): boolean {
+    return this.ready && this.forkSupported;
   }
 
   public async initialize(): Promise<void> {
@@ -824,6 +851,7 @@ export class CopilotHistoryReader {
         }
         this.ready = true;
       }
+      this.forkSupported = typeof this.client?.rpc?.sessions?.fork === "function";
     } catch (error) {
       this.failure = errorMessage(error);
       if (this.client) {
@@ -861,6 +889,19 @@ export class CopilotHistoryReader {
     }
     await this.client.start();
     return this.currentPageReader()(request);
+  }
+
+  public async forkSession(request: SessionsForkRequest): Promise<SessionForkResult> {
+    if (!this.ready || !this.client) {
+      throw new Error(this.failure ?? "Copilot conversation branching is unavailable");
+    }
+    await this.client.start();
+    const sessions = this.client.rpc?.sessions;
+    const fork = sessions?.fork;
+    if (!sessions || typeof fork !== "function") {
+      throw new Error("The installed Copilot SDK does not expose sessions.fork");
+    }
+    return parseSessionForkResult(await fork.call(sessions, request));
   }
 
   private currentPageReader(): PersistedEventsPageReader {
@@ -908,6 +949,102 @@ export function isRootAgentMessageEvent(event: JsonObject): boolean {
     return false;
   }
   return true;
+}
+
+export type BranchPoint =
+  | { ok: true; toEventId?: string }
+  | { ok: false; reason: "missing" | "tool-calls" | "unfinished" | "untracked" };
+
+// A branch keeps every event up to the end of the reply's own turn, so its tool calls have their results.
+// The returned toEventId is the next event after that turn; without one, the branch keeps all events.
+export function branchPointAfterReply(events: readonly JsonObject[], messageId: string): BranchPoint {
+  let replyIndex = -1;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event?.type === "assistant.message" &&
+      isRootAgentMessageEvent(event) &&
+      isRecord(event.data) &&
+      event.data.messageId === messageId
+    ) {
+      replyIndex = index;
+      break;
+    }
+  }
+  if (replyIndex < 0) {
+    return { ok: false, reason: "missing" };
+  }
+  const replyData = eventData(events[replyIndex] ?? {});
+  if (Array.isArray(replyData.toolRequests) && replyData.toolRequests.length > 0) {
+    return { ok: false, reason: "tool-calls" };
+  }
+
+  const turnStart = events.slice(0, replyIndex).reverse().find((event) => (
+    event.type === "assistant.turn_start" && isRootAgentMessageEvent(event)
+  ));
+  const turnId = turnStart === undefined ? undefined : eventData(turnStart).turnId;
+  const turnEndIndex = events.findIndex((event, index) => (
+    index > replyIndex &&
+    event.type === "assistant.turn_end" &&
+    isRootAgentMessageEvent(event) &&
+    (turnId === undefined || eventData(event).turnId === turnId)
+  ));
+  if (turnEndIndex < 0) {
+    return { ok: false, reason: "unfinished" };
+  }
+
+  const next = events[turnEndIndex + 1];
+  if (next === undefined) {
+    return { ok: true };
+  }
+  if (typeof next.id !== "string" || next.id.length === 0) {
+    return { ok: false, reason: "untracked" };
+  }
+  return { ok: true, toEventId: next.id };
+}
+
+function eventData(event: JsonObject): JsonObject {
+  return isRecord(event.data) ? event.data : {};
+}
+
+export interface SessionUsageTotals {
+  totalNanoAiu: number | null;
+  limitNano: number | null;
+}
+
+// Each checkpoint restates the session's running total; each usage record adds one call's cost.
+export function sessionUsageTotals(events: readonly JsonObject[]): SessionUsageTotals {
+  let totalNanoAiu: number | null = null;
+  let limitNano: number | null = null;
+  for (const event of events) {
+    const data = eventData(event);
+    if (event.type === "session.usage_checkpoint") {
+      const total = data.totalNanoAiu;
+      if (typeof total === "number" && Number.isFinite(total)) {
+        totalNanoAiu = total;
+      }
+    } else if (event.type === "session.usage_record") {
+      const copilotUsage = isRecord(data.usage) && isRecord(data.usage.copilotUsage)
+        ? data.usage.copilotUsage
+        : undefined;
+      const amount = copilotUsage?.totalNanoAiu;
+      if (typeof amount === "number" && Number.isFinite(amount)) {
+        totalNanoAiu = (totalNanoAiu ?? 0) + amount;
+      }
+    } else if (event.type === "session.session_limits_changed") {
+      const sessionLimits = isRecord(data.sessionLimits) ? data.sessionLimits : undefined;
+      const maxAiCredits = sessionLimits?.maxAiCredits;
+      limitNano = typeof maxAiCredits === "number" && Number.isFinite(maxAiCredits)
+        ? maxAiCredits * 1_000_000_000
+        : null;
+    }
+  }
+  return { totalNanoAiu, limitNano };
+}
+
+// The Copilot CLI writes a fork info event directly after the history it copied.
+export function forkMarkerIndex(events: readonly JsonObject[]): number {
+  return events.findIndex((event) => event.type === "session.info" && eventData(event).infoType === "fork");
 }
 
 function validTimestamp(value: unknown): value is string {

@@ -163,6 +163,12 @@ function replayNativeHistoryThroughAcp(sessionId, update) {
           status: "completed"
         });
       }
+    } else if (event.type === "session.info" && event.data.infoType === "fork") {
+      // The CLI replays a branch's fork marker as ordinary text over ACP.
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: event.data.message }
+      });
     }
   }
 }
@@ -897,7 +903,43 @@ export class CopilotClient {
             cursorStatus: "ok",
             hasMore
           };
-        }
+        },
+        ...(process.env.TEST_FORK_UNSUPPORTED === "true" ? {} : {
+          fork: async ({ sessionId, toEventId, name }) => {
+            appendFileSync(
+              path.join(workingDirectory, "native-sdk-forks.jsonl"),
+              JSON.stringify({ sessionId, toEventId, name }) + "\\n"
+            );
+            const historyPath = path.join(workingDirectory, "native-history.json");
+            let history = {};
+            try {
+              history = JSON.parse(readFileSync(historyPath, "utf8"));
+            } catch (error) {
+              if (error.code !== "ENOENT") throw error;
+            }
+            const events = history[sessionId] ?? [];
+            const end = toEventId === undefined
+              ? events.length
+              : events.findIndex((event) => event.id === toEventId);
+            if (end < 0) {
+              throw new Error("Event " + toEventId + " is not in conversation " + sessionId);
+            }
+            const branchId = "session-branch-" + (Object.keys(history).length + 1);
+            // Like the CLI, the branch records a fork marker after the copied history.
+            history[branchId] = [
+              ...events.slice(0, end),
+              {
+                id: branchId + "-fork-info",
+                type: "session.info",
+                timestamp: new Date().toISOString(),
+                parentId: null,
+                data: { infoType: "fork", message: 'Forked from "' + (name ?? "") + '"' }
+              }
+            ];
+            writeFileSync(historyPath, JSON.stringify(history));
+            return { sessionId: branchId, ...(name === undefined ? {} : { name }) };
+          }
+        })
       }
     };
   }
@@ -988,6 +1030,7 @@ async function startTestServer(t: TestContext, options: {
   loadResumeNotifications?: boolean;
   failRecoveryLoads?: boolean;
   profileSessions?: boolean;
+  forkUnsupported?: boolean;
   agentOptions?: boolean;
   // Starts a restarted server on an earlier server's directory, keeping its home and projects.
   reuseDirectory?: string;
@@ -1112,6 +1155,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_HISTORY_READ_ERROR: String(options.nativeHistory?.readError ?? false),
       TEST_HISTORY_CURSOR_EXPIRED: String(options.nativeHistory?.cursorExpired ?? false),
       TEST_HISTORY_UNSUPPORTED: String(options.nativeHistory?.unsupported ?? !options.nativeHistory),
+      TEST_FORK_UNSUPPORTED: String(options.forkUnsupported ?? false),
       TEST_PROMPT_DELAY_MS: String(options.promptDelayMs ?? 20),
       TEST_MCP_RELOAD_DELAY_MS: String(options.reloadDelayMs ?? 200),
       SHELL: "/bin/sh",
@@ -1985,6 +2029,147 @@ test("refuses to archive a conversation while it processes a prompt", async (t) 
   assert.equal(response.status, 409);
   assert.equal(await server.metadata("session-archive.json").catch(() => undefined), undefined);
   assert.equal((await working).status, 200);
+});
+
+test("branches a final Copilot reply into a nested conversation that keeps the history up to that reply", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  const response = await server.post("branch", { messageId: "branch-final-reply" });
+  assert.equal(response.status, 201);
+  const created = await response.json() as JsonObject;
+  assert.ok(isRecord(created.session));
+  const branch = created.session;
+  const branchId = String(branch.sessionId);
+  assert.match(branchId, /^session-branch-/);
+  assert.match(String(branch.title), /^Branch of /);
+  assert.deepEqual(branch.branchOf, {
+    sessionId: server.sessionId,
+    createdAt: branch.lastActivityAt,
+    inheritedNanoAiu: 1_750_000_000
+  });
+  assert.deepEqual(await server.metadata("session-branches.json"), {
+    [branchId]: { parentSessionId: server.sessionId, createdAt: branch.lastActivityAt, inheritedNanoAiu: 1_750_000_000 }
+  });
+  assert.deepEqual(await server.metadata("session-usage.json"), {
+    [branchId]: { aicNano: 1_750_000_000, aicLimit: 5_000_000_000 }
+  });
+  assert.deepEqual(
+    (await server.nativeHistory() as Record<string, JsonObject[]>)[branchId]?.map((event) => event.id),
+    [
+      "branch-question-event", "turn-1-start", "branch-tool-reply-event", "branch-tool-done",
+      "turn-1-end", "branch-limit", "branch-checkpoint", "branch-record", "turn-2-start",
+      "branch-final-reply-event", "turn-2-end", `${branchId}-fork-info`
+    ]
+  );
+  const forks = (await readFile(path.join(server.projectsDirectory, "native-sdk-forks.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line) as unknown);
+  assert.deepEqual(forks, [{ sessionId: server.sessionId, toEventId: "branch-usage", name: branch.title }]);
+
+  const loaded = await (await server.post("load", {}, branchId)).json() as JsonObject;
+  assert.deepEqual(loaded.usage, {
+    aicNano: 0,
+    aicLimit: 5_000_000_000,
+    sessionAicNano: 1_750_000_000,
+    inheritedAicNano: 1_750_000_000
+  });
+
+  const list = await (await fetch(`${server.baseUrl}/api/sessions`, { headers: server.headers })).json() as JsonObject;
+  assert.equal(list.branchingAvailable, true);
+  const listed = Array.isArray(list.sessions)
+    ? list.sessions.filter(isRecord).find((session) => session.sessionId === branchId)
+    : undefined;
+  assert.deepEqual(listed?.branchOf, {
+    sessionId: server.sessionId,
+    createdAt: branch.lastActivityAt,
+    inheritedNanoAiu: 1_750_000_000
+  });
+});
+
+test("a branch of a conversation without recorded usage shows no credit figure", async (t) => {
+  const withoutUsage = branchingConversationEvents().filter((event) => ![
+    "session.usage_record", "session.usage_checkpoint", "session.session_limits_changed"
+  ].includes(String(event.type)));
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: withoutUsage }
+  });
+  const response = await server.post("branch", { messageId: "branch-final-reply" });
+  assert.equal(response.status, 201);
+  const created = await response.json() as JsonObject;
+  assert.ok(isRecord(created.session));
+  const loaded = await (await server.post("load", {}, String(created.session.sessionId))).json() as JsonObject;
+  assert.deepEqual(loaded.usage, {
+    aicNano: null,
+    aicLimit: null,
+    sessionAicNano: null,
+    inheritedAicNano: 0
+  });
+});
+
+test("refuses to branch a reply that requested tools or whose turn has not ended", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: {
+      events: [
+        ...branchingConversationEvents().slice(0, 3),
+        nativeTranscriptEvent("assistant.message", "branch-open-reply", "Still working", 3)
+      ]
+    }
+  });
+  for (const [messageId, pattern] of [
+    ["branch-tool-reply", /Only a final Copilot reply/],
+    ["branch-open-reply", /finish/]
+  ] as const) {
+    const response = await server.post("branch", { messageId });
+    assert.equal(response.status, 409);
+    assert.match(String((await response.json() as JsonObject).error), pattern);
+  }
+  assert.equal(await server.metadata("session-branches.json").catch(() => undefined), undefined);
+});
+
+test("refuses to branch a conversation while it processes a prompt", async (t) => {
+  const server = await startTestServer(t, {
+    profileSessions: true,
+    promptDelayMs: 1_000,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  const working = server.post("messages", { text: "working" });
+  await server.waitForPrompt("working");
+  const response = await server.post("branch", { messageId: "branch-final-reply" });
+  assert.equal(response.status, 409);
+  assert.match(String((await response.json() as JsonObject).error), /Wait for Copilot to finish/);
+  assert.equal((await working).status, 200);
+});
+
+test("hides conversation branching when the Copilot SDK cannot fork sessions", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    forkUnsupported: true,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  const list = await (await fetch(`${server.baseUrl}/api/sessions`, { headers: server.headers })).json() as JsonObject;
+  assert.equal(list.branchingAvailable, false);
+  const response = await server.post("branch", { messageId: "branch-final-reply" });
+  assert.equal(response.status, 409);
+  assert.match(String((await response.json() as JsonObject).error), /does not support branching/);
+});
+
+test("forgets a branch's lineage when the branch is deleted", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeSessionDelete: true,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  const created = await (await server.post("branch", { messageId: "branch-final-reply" })).json() as JsonObject;
+  assert.ok(isRecord(created.session));
+  const deleted = await fetch(`${server.baseUrl}/api/sessions/${String(created.session.sessionId)}`, {
+    method: "DELETE",
+    headers: server.headers
+  });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await server.metadata("session-branches.json"), {});
 });
 
 test("keeps archived state with replaced empty conversations and forgets it when deleted", async (t) => {
@@ -3741,6 +3926,63 @@ const holdConversationDeletions = `
     return response;
   };
 `;
+
+test("branches a final Copilot reply into a nested conversation the user can open", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 30_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeMessages: true,
+    nativeHistory: { events: branchingConversationEvents() },
+    aicUsageEvents: 2
+  });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`document.querySelector("#messages").textContent.includes("Final answer") && !document.querySelector("#send-prompt").disabled`);
+  assert.equal(await evaluate(`document.querySelectorAll("#messages .message-branch").length`), 1);
+  assert.equal(
+    await evaluate(`Boolean(document.querySelector('[data-message-key="native:assistant:branch-tool-reply"] .message-branch'))`),
+    false
+  );
+
+  await evaluate(`document.querySelector('[data-message-key="native:assistant:branch-final-reply"] .message-branch').click()`);
+  await waitFor(`Boolean(document.querySelector(".session-item-row.is-nested .session-item")) && Boolean(document.querySelector(".branch-origin"))`);
+  const branchId = await evaluate(`document.querySelector(".session-item-row.is-nested .session-item").dataset.sessionId`);
+  assert.match(String(branchId), /^session-branch-/);
+  assert.equal(
+    await evaluate(`document.querySelector(".session-item-row.is-nested").previousElementSibling.querySelector(".session-item").dataset.sessionId`),
+    server.sessionId
+  );
+  await waitFor(`document.querySelector("button.session-item.active")?.dataset.sessionId === ${JSON.stringify(branchId)} && document.querySelector("#messages").textContent.includes("Final answer")`);
+  assert.match(String(await evaluate(`document.querySelector(".branch-origin").textContent`)), /Branched from/);
+  // The CLI replays the fork marker over ACP; the transcript must show the history, not that marker.
+  assert.equal(await evaluate(`document.querySelector("#messages").textContent.includes("Forked from")`), false);
+  // The branch counts only credits spent since it was created; the 1.75 it copied stays with the original.
+  await waitFor(`document.querySelector("#usage-aic").textContent === "0 cr · session 1.75 / 5 cr"`);
+  assert.match(
+    String(await evaluate(`document.querySelector(".branch-origin").textContent`)),
+    /1\.75 cr of earlier history not counted here/
+  );
+  await waitFor(`!document.querySelector("#prompt-input").disabled`);
+  await evaluate(`
+    const input = document.querySelector("#prompt-input");
+    input.value = "branch follow-up";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await server.waitForPrompt("branch follow-up");
+  await waitFor(`document.querySelector("#usage-aic").textContent === "2 cr · session 3.75 / 5 cr"`);
+  assert.equal(
+    (await server.requests()).find((request) => request.text === "branch follow-up")?.sessionId,
+    branchId
+  );
+
+  await evaluate(`document.querySelector(".branch-origin-link").click()`);
+  await waitFor(`document.querySelector("button.session-item.active")?.dataset.sessionId === ${JSON.stringify(server.sessionId)}`);
+  assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
+});
 
 // Browser tests in each block run concurrently; every test starts its own server, Chrome profile, and temp directories.
 describe("browser UI flows 1", { concurrency: 4 }, () => {
@@ -12689,6 +12931,33 @@ test("keeps the rich composer readable and bounded in light and dark themes", {
   }
 });
 });
+
+// One prompt answered by two model turns: the first requests a tool, the second is the final reply.
+// The copied history carries 1.75 credits of usage and a 5-credit session limit.
+function branchingConversationEvents(): JsonObject[] {
+  const turnEvent = (type: "assistant.turn_start" | "assistant.turn_end", turnId: string): JsonObject => ({
+    id: `${turnId}-${type.slice("assistant.turn_".length)}`,
+    type,
+    parentId: null,
+    data: { turnId }
+  });
+  return [
+    nativeTranscriptEvent("user.message", "branch-question", "Question", 0),
+    turnEvent("assistant.turn_start", "turn-1"),
+    nativeTranscriptEvent("assistant.message", "branch-tool-reply", "Checking", 1, {
+      toolRequests: [{ toolCallId: "branch-call", name: "bash" }]
+    }),
+    { id: "branch-tool-done", type: "tool.execution_complete", parentId: null, data: { toolCallId: "branch-call", success: true } },
+    turnEvent("assistant.turn_end", "turn-1"),
+    { id: "branch-limit", type: "session.session_limits_changed", parentId: null, data: { sessionLimits: { maxAiCredits: 5 } } },
+    { id: "branch-checkpoint", type: "session.usage_checkpoint", parentId: null, data: { totalNanoAiu: 1_500_000_000 } },
+    { id: "branch-record", type: "session.usage_record", parentId: null, data: { usage: { copilotUsage: { totalNanoAiu: 250_000_000 } } } },
+    turnEvent("assistant.turn_start", "turn-2"),
+    nativeTranscriptEvent("assistant.message", "branch-final-reply", "Final answer", 2),
+    turnEvent("assistant.turn_end", "turn-2"),
+    { id: "branch-usage", type: "session.usage_checkpoint", parentId: null, data: {} }
+  ];
+}
 
 function longConversationEvents(count: number, content = "Stored message"): JsonObject[] {
   return Array.from({ length: count }, (_, index) => nativeTranscriptEvent(

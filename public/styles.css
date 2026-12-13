@@ -384,6 +384,35 @@ button:disabled {
   margin: 2px 0;
 }
 
+.session-item-row.is-nested {
+  margin-left: calc(min(var(--branch-depth, 1), 4) * 14px);
+}
+
+.session-item-row.is-nested::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 50%;
+  left: -9px;
+  width: 8px;
+  border-bottom: 1px solid var(--border);
+  border-left: 1px solid var(--border);
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
+}
+
+.session-title > svg {
+  width: 12px;
+  height: 12px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  fill: none;
+  stroke: var(--accent-strong);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+
 .session-action {
   display: grid;
   position: absolute;
@@ -1130,6 +1159,79 @@ button:disabled {
   stroke-linecap: round;
   stroke-linejoin: round;
   stroke-width: 1.8;
+}
+
+.message-branch:disabled {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.message .message-branch:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.message-branch.is-busy svg {
+  display: none;
+}
+
+.message-branch.is-busy::after {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: branch-spin 800ms linear infinite;
+}
+
+@keyframes branch-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.branch-origin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: var(--content-width);
+  margin: 0 auto 14px;
+  padding: 7px 11px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.branch-origin > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.branch-origin strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.branch-origin-link {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-strong);
+  font: inherit;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.branch-origin-link:hover,
+.branch-origin-link:focus-visible {
+  text-decoration: underline;
 }
 
 .message-body {

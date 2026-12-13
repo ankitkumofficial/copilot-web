@@ -270,7 +270,9 @@ function createConversationState(sessionId = null) {
     activeSessionTitleOverride: null,
     usage: {
       aicNano: null,
-      aicLimit: null
+      aicLimit: null,
+      sessionAicNano: null,
+      inheritedAicNano: null
     },
     contextUsage: {
       used: null,
@@ -699,6 +701,7 @@ const state = {
   projectsDirectory: "",
   newSessionDefaults: null,
   nativeMessageHistoryAvailable: false,
+  branchingAvailable: false,
   quota: {
     status: "loading",
     used: null,
@@ -2762,9 +2765,11 @@ function renderUsage(conversation = activeConversation()) {
   if (conversation !== activeConversation()) {
     return;
   }
-  const { aicNano, aicLimit } = conversation?.usage ?? {
+  const { aicNano, aicLimit, sessionAicNano, inheritedAicNano } = conversation?.usage ?? {
     aicNano: null,
-    aicLimit: null
+    aicLimit: null,
+    sessionAicNano: null,
+    inheritedAicNano: null
   };
   const { used, size } = conversation?.contextUsage ?? {
     used: null,
@@ -2779,20 +2784,32 @@ function renderUsage(conversation = activeConversation()) {
   elements.usageAicMetric.hidden = !hasAicUsage;
   elements.usageContextMetric.hidden = !hasContextUsage;
   elements.usageSummary.hidden = false;
-  elements.usageAicMetric.title =
-    "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
+  elements.usageAicMetric.title = Number.isFinite(sessionAicNano)
+    ? branchUsageTitle(inheritedAicNano, sessionAicNano, aicLimit)
+    : "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
   elements.usageContextMetric.title =
     "Latest ACP-reported context usage: tokens used / total context-window size.";
   renderQuota();
   if (hasAicUsage) {
-    elements.usageAic.textContent = `${formatAic(aicNano)}${
-      Number.isFinite(aicLimit) ? ` / ${formatAic(aicLimit)}` : ""
-    } cr`;
+    elements.usageAic.textContent = Number.isFinite(sessionAicNano) && Number.isFinite(aicLimit)
+      ? `${formatAic(aicNano)} cr · session ${formatAic(sessionAicNano)} / ${formatAic(aicLimit)} cr`
+      : `${formatAic(aicNano)}${Number.isFinite(aicLimit) ? ` / ${formatAic(aicLimit)}` : ""} cr`;
   }
   if (hasContextUsage) {
     elements.usageContext.textContent =
       `${formatContextTokens(used)} / ${formatContextTokens(size)}`;
   }
+}
+
+function branchUsageTitle(inheritedNano, sessionNano, limitNano) {
+  const parts = ["Credits used in this branch since it was created."];
+  if (Number.isFinite(inheritedNano) && inheritedNano > 0) {
+    parts.push(`Excludes ${formatAic(inheritedNano)} cr of history from the conversation it branched from.`);
+  }
+  if (Number.isFinite(limitNano)) {
+    parts.push(`The session limit counts all ${formatAic(sessionNano)} cr used in the session.`);
+  }
+  return parts.join(" ");
 }
 
 function resetContextUsage(conversation) {
@@ -2805,7 +2822,9 @@ function resetContextUsage(conversation) {
 function resetUsage(conversation = activeConversation() ?? state.composer) {
   conversation.usage = {
     aicNano: null,
-    aicLimit: null
+    aicLimit: null,
+    sessionAicNano: null,
+    inheritedAicNano: null
   };
   resetContextUsage(conversation);
   conversation.usageRevision += 1;
@@ -2831,6 +2850,12 @@ function applySessionUsage(value, conversation, expectedRevision) {
       : null,
     aicLimit: typeof value.aicLimit === "number" && Number.isFinite(value.aicLimit)
       ? value.aicLimit
+      : null,
+    sessionAicNano: typeof value.sessionAicNano === "number" && Number.isFinite(value.sessionAicNano)
+      ? value.sessionAicNano
+      : null,
+    inheritedAicNano: typeof value.inheritedAicNano === "number" && Number.isFinite(value.inheritedAicNano)
+      ? value.inheritedAicNano
       : null
   };
   conversation.usage = usage;
@@ -3292,12 +3317,52 @@ function renderSessionList() {
     return;
   }
 
-  for (const session of activeSessions) {
-    elements.sessionList.append(createSessionRow(session));
-  }
+  appendSessionRows(activeSessions, Boolean(filter));
   if (archivedSessions.length > 0) {
     elements.sessionList.append(createArchivedSessionSection(archivedSessions));
   }
+}
+
+// Branches sit under the reply they came from. Searching lists matches flat, so no match is hidden.
+function appendSessionRows(sessions, flat) {
+  const visibleIds = new Set(sessions.map((session) => session.sessionId));
+  const childrenByParent = new Map();
+  const nestedIds = new Set();
+  if (!flat) {
+    for (const session of sessions) {
+      const parentId = session.branchOf?.sessionId;
+      if (!parentId || parentId === session.sessionId || !visibleIds.has(parentId)) {
+        continue;
+      }
+      childrenByParent.set(parentId, [...(childrenByParent.get(parentId) ?? []), session]);
+      nestedIds.add(session.sessionId);
+    }
+  }
+  const appended = new Set();
+  const appendTree = (session, depth) => {
+    if (appended.has(session.sessionId)) {
+      return;
+    }
+    appended.add(session.sessionId);
+    elements.sessionList.append(createSessionRow(session, { nested: depth > 0, depth }));
+    for (const child of (childrenByParent.get(session.sessionId) ?? []).sort(compareBranchCreation)) {
+      appendTree(child, depth + 1);
+    }
+  };
+  for (const session of sessions) {
+    if (!nestedIds.has(session.sessionId)) {
+      appendTree(session, 0);
+    }
+  }
+  // Branch links that form a cycle leave their sessions unreached; list them flat rather than hide them.
+  for (const session of sessions) {
+    appendTree(session, 0);
+  }
+}
+
+function compareBranchCreation(left, right) {
+  return String(left.branchOf?.createdAt ?? "").localeCompare(String(right.branchOf?.createdAt ?? "")) ||
+    left.sessionId.localeCompare(right.sessionId);
 }
 
 function createArchivedSessionSection(sessions) {
@@ -3335,7 +3400,7 @@ function createArchivedSessionSection(sessions) {
   return section;
 }
 
-function createSessionRow(session, { archived = false } = {}) {
+function createSessionRow(session, { archived = false, nested = false, depth = 0 } = {}) {
   const row = document.createElement("div");
   const conversation = conversationState(session.sessionId, false);
   const title = conversationTitleForDisplay(session);
@@ -3346,14 +3411,17 @@ function createSessionRow(session, { archived = false } = {}) {
   const deleting = state.deletingSessionIds.has(session.sessionId);
   const archiving = state.archivingSessionIds.has(session.sessionId);
   const canDelete = state.capabilities.sessionCapabilities.delete;
-  row.className = "session-item-row has-actions";
+  row.className = `session-item-row has-actions${nested ? " is-nested" : ""}`;
+  if (nested) {
+    row.style.setProperty("--branch-depth", String(depth));
+  }
   const button = document.createElement("button");
   button.type = "button";
   button.className = `session-item${session.sessionId === state.activeSessionId ? " active" : ""}`;
   button.dataset.sessionId = session.sessionId;
   button.disabled = deleting;
   button.innerHTML = `
-    <span class="session-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+    <span class="session-title" title="${escapeHtml(title)}">${session.branchOf && !nested ? branchIconMarkup : ""}${escapeHtml(title)}</span>
     <span class="session-meta">${escapeHtml(relativeTime(session.lastActivityAt))}</span>
     ${deleting
       ? `<span class="session-status session-status-deleting" role="status">Deleting</span>`
@@ -3435,6 +3503,7 @@ function renderConversationControls() {
   renderConfigurationControls();
   syncChangesPanelSession();
   renderComposerStartingState();
+  syncMessageBranchButtons();
 }
 
 function syncChangesPanelSession() {
@@ -3465,6 +3534,18 @@ const copyIconMarkup = `
     <path d="M16 8V6a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"></path>
   </svg>
 `;
+const branchIconMarkup = `
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <circle cx="6" cy="5" r="2.2"></circle>
+    <circle cx="6" cy="19" r="2.2"></circle>
+    <circle cx="18" cy="7" r="2.2"></circle>
+    <path d="M6 7.2v9.6"></path>
+    <path d="M18 9.2c0 5-6 4.2-12 7.4"></path>
+  </svg>
+`;
+const branchLabel = "Ask in a separate conversation";
+const branchWaitLabel = "Wait for Copilot to finish before starting a separate conversation";
+const branchCreatingLabel = "Creating a separate conversation";
 const codeCopyButtonMarkup =
   `<button type="button" class="block-copy code-copy" title="Copy code" aria-label="Copy code">${copyIconMarkup.trim()}</button>`;
 const tableCopyButtonMarkup =
@@ -3699,6 +3780,80 @@ async function copyTable(button) {
   // Rich targets (including the composer) paste the HTML table; plain-text
   // targets get equivalent Markdown.
   await copyBlock(button, { text: tableMarkdown(table), html: table.outerHTML }, "Table");
+}
+
+function syncMessageBranchButtons(conversation = activeConversation()) {
+  const busy = promptIsActive(conversation);
+  for (const button of elements.messages.querySelectorAll(".message-branch")) {
+    if (button.classList.contains("is-busy")) {
+      continue;
+    }
+    button.disabled = busy;
+    button.title = busy ? branchWaitLabel : branchLabel;
+    button.setAttribute("aria-label", button.title);
+  }
+}
+
+async function branchConversationFromReply(message, button) {
+  const conversation = activeConversation();
+  if (!conversation || promptIsActive(conversation) || button.classList.contains("is-busy")) {
+    return;
+  }
+  button.classList.add("is-busy");
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.title = branchCreatingLabel;
+  button.setAttribute("aria-label", branchCreatingLabel);
+  try {
+    const result = await api(`/api/sessions/${encodeURIComponent(conversation.sessionId)}/branch`, {
+      method: "POST",
+      body: JSON.stringify({ messageId: message.nativeMessageId })
+    });
+    upsertSession(result.session);
+    await loadConversation(result.session.sessionId);
+    setStatus("Created a separate conversation");
+    elements.input.focus();
+  } catch (error) {
+    showError(error, conversation);
+  } finally {
+    button.classList.remove("is-busy");
+    button.removeAttribute("aria-busy");
+    syncMessageBranchButtons();
+  }
+}
+
+function renderBranchOrigin(conversation) {
+  const session = state.sessions.find((item) => item.sessionId === conversation?.sessionId);
+  if (!session?.branchOf) {
+    return;
+  }
+  const inherited = session.branchOf.inheritedNanoAiu;
+  const hasInherited = Number.isFinite(inherited) && inherited > 0;
+  const note = hasInherited ? ` · ${formatAic(inherited)} cr of earlier history not counted here` : "";
+  const origin = document.createElement("div");
+  origin.className = "branch-origin";
+  if (hasInherited) {
+    origin.title = `Credits in this branch count from when it was created. The ${formatAic(inherited)} cr used before the reply stays with the original conversation.`;
+  }
+  const text = document.createElement("span");
+  const parent = state.sessions.find((item) => item.sessionId === session.branchOf.sessionId);
+  if (parent) {
+    const parentTitle = document.createElement("strong");
+    parentTitle.textContent = conversationTitleForDisplay(parent);
+    text.append("↳ Branched from ", parentTitle, " after this reply", note);
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "branch-origin-link";
+    link.textContent = "Go to original";
+    link.addEventListener("click", () => {
+      void loadConversation(parent.sessionId);
+    });
+    origin.append(text, link);
+  } else {
+    text.textContent = `↳ Branched from a conversation that was deleted${note}`;
+    origin.append(text);
+  }
+  elements.messages.append(origin);
 }
 
 async function copyMessage(message, button) {
@@ -6595,6 +6750,29 @@ function renderMessageSelectionSummary(message, messageIndex) {
   return row;
 }
 
+function messageCanBranch(message) {
+  return state.branchingAvailable &&
+    message.role === "assistant" &&
+    message.completed === true &&
+    message.nativeFinalReply === true &&
+    typeof message.nativeMessageId === "string" &&
+    message.nativeMessageId.length > 0;
+}
+
+function createBranchButton(message) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "message-copy message-branch";
+  button.innerHTML = branchIconMarkup;
+  button.title = branchLabel;
+  button.setAttribute("aria-label", branchLabel);
+  button.disabled = promptIsActive(activeConversation());
+  button.addEventListener("click", () => {
+    void branchConversationFromReply(message, button);
+  });
+  return button;
+}
+
 function createMessageArticle(message, index) {
   const article = document.createElement("article");
   article.className = `message ${message.role}`;
@@ -6629,6 +6807,9 @@ function createMessageArticle(message, index) {
       void copyMessage(message, copy);
     });
     header.append(copy);
+    if (messageCanBranch(message)) {
+      header.append(createBranchButton(message));
+    }
   }
   const body = document.createElement("div");
   body.className = "message-body";
@@ -6781,6 +6962,7 @@ function renderMessages(conversation = activeConversation()) {
     warning.textContent = conversation.historyWarning;
     elements.messages.append(warning);
   }
+  renderBranchOrigin(conversation);
   if (!conversation || conversation.messages.length === 0) {
     clearMessageSelectionHighlight();
     hideAskSelection();
@@ -7236,6 +7418,12 @@ function upsertNativeReasoning(record, conversation, assistantMessage) {
   scheduleMessagesRender(conversation, inserted ? null : group);
 }
 
+// A reply that requested tools continues in later turns, so only a final reply can start a branch.
+function isFinalReplyRecord(record) {
+  return record.role === "assistant" &&
+    !(Array.isArray(record.toolCallIds) && record.toolCallIds.length > 0);
+}
+
 function ingestNativeMessage(record, conversation) {
   if (
     !record ||
@@ -7341,6 +7529,7 @@ function ingestNativeMessage(record, conversation) {
     }
     message.nativeMessageId = record.messageId;
     message.nativeEventId = record.eventId;
+    message.nativeFinalReply = isFinalReplyRecord(record);
     message.legacyFallback = false;
     if (typeof record.clientPromptId === "string") {
       message.clientPromptId = record.clientPromptId;
@@ -7374,6 +7563,7 @@ function ingestNativeMessage(record, conversation) {
     attachments,
     nativeMessageId: record.messageId,
     nativeEventId: record.eventId,
+    nativeFinalReply: isFinalReplyRecord(record),
     nativeRevision: Number(record.revision) || 0,
     completed: record.completion === "completed"
   };
@@ -8407,6 +8597,7 @@ async function refreshSessions() {
   state.newSessionDefaults = result.newSessionDefaults ?? state.newSessionDefaults;
   state.nativeMessageHistoryAvailable =
     result.nativeMessageHistoryAvailable === true;
+  state.branchingAvailable = result.branchingAvailable === true;
   renderSessionList();
   renderConversationControls();
   renderConnectionStatus();
@@ -10241,6 +10432,14 @@ function connectEvents() {
         data.sessionId,
         typeof data.archivedAt === "string" ? data.archivedAt : null
       );
+    }
+  });
+  source.addEventListener("session-usage", (event) => {
+    const data = JSON.parse(event.data);
+    if (typeof data?.sessionId === "string") {
+      const conversation = conversationState(data.sessionId);
+      conversation.usageRevision += 1;
+      applySessionUsage(data.usage, conversation);
     }
   });
   source.addEventListener("session-replaced", (event) => {

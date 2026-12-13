@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { isRecord } from "./acp.js";
@@ -188,5 +188,17 @@ export class AttachmentStore {
 
   public async deleteSession(sessionId: string): Promise<void> {
     await rm(this.sessionDirectory(sessionId), { recursive: true, force: true });
+  }
+
+  // A branch shares its source's history, so it needs the same attachment copies.
+  public async copySession(sourceId: string, targetId: string): Promise<void> {
+    await cp(this.sessionDirectory(sourceId), this.sessionDirectory(targetId), {
+      recursive: true,
+      force: true
+    }).catch((error: unknown) => {
+      if (!(isRecord(error) && error.code === "ENOENT")) {
+        throw error;
+      }
+    });
   }
 }

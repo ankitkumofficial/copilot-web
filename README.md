@@ -35,6 +35,15 @@ remote service.
   renamed, restored, or deleted. Archiving is local to Copilot Web and does not
   change the Copilot CLI session; it is refused while a conversation is working
   or has queued prompts.
+- Ask in a separate conversation: on a final Copilot reply, choose the branch
+  icon beside the copy icon to start a new conversation with the history up to
+  that reply. The branch opens right away, is nested under its source in the
+  sidebar, and shows a banner with a link back to the source. A branch's
+  AI-credit usage counts only credits spent since it was created; the banner
+  notes the credits carried over from the source, and a session limit is shown
+  against the whole session total. The branch icon is hidden when the installed
+  Copilot CLI does not provide `sessions.fork`, and it is disabled while the
+  source conversation is working.
 - Delete conversations in the background. Confirmation immediately opens a new
   conversation if you are viewing the one being deleted. Its sidebar row shows
   **Deleting** until deletion finishes, without blocking other conversations;
@@ -472,7 +481,9 @@ loaded using their recorded working directory.
 
 Custom conversation titles are stored in
 `~/.copilot-web/session-titles.json`. Archived conversations are recorded in
-`~/.copilot-web/session-archive.json`. Cumulative conversation AI-credit usage is
+`~/.copilot-web/session-archive.json`, and the conversations branched from a
+reply are linked to their source in `~/.copilot-web/session-branches.json`.
+Cumulative conversation AI-credit usage is
 stored in `~/.copilot-web/session-usage.json`, and last-activity timestamps used
 for sidebar ordering are stored in `~/.copilot-web/session-activity.json`.
 Per-conversation context, model, reasoning, and agent preferences are stored in

@@ -37,6 +37,7 @@ export interface SessionInfo {
   title?: string;
   customTitle?: string;
   updatedAt?: string;
+  branchOf?: { sessionId: string; createdAt: string; inheritedNanoAiu?: number };
 }
 
 export interface SessionSetup {
@@ -1181,6 +1182,21 @@ export class AcpConnectionManager {
 
   public getSessionContext(sessionId: string): ContextTier | undefined {
     return this.sessionConnections.get(sessionId)?.context;
+  }
+
+  // A branch starts with the model, effort, and context its source used.
+  public copySessionPreferences(sourceSessionId: string, targetSessionId: string): void {
+    const context = this.sessionContextPreferences.get(sourceSessionId);
+    const configPreferences = this.sessionConfigPreferences.get(sourceSessionId);
+    if (context) {
+      this.sessionContextPreferences.set(targetSessionId, context);
+    }
+    if (configPreferences) {
+      this.sessionConfigPreferences.set(targetSessionId, new Map(configPreferences));
+    }
+    if (context || configPreferences) {
+      this.schedulePreferencesSave();
+    }
   }
 
   public isSessionUnprompted(sessionId: string): boolean {
