@@ -250,7 +250,8 @@ remote service.
   [Interactive terminal](#interactive-terminal).
 - Review uncommitted changes and browse files in the **Repository** panel
   (**More actions** (⋯) menu in the message bar, or `Ctrl+Shift+G`). It opens on
-  **Current changes** by default. **Files** is the first tab: a tree of the
+  **Current changes** by default. The tabs are icons; hover over one to see its
+  name. **Files** is the first tab: a tree of the
   repository's files and folders as they are on disk, including ignored and
   untracked ones. Names starting with `.`, such as `.env` and `.git`, are hidden
   until you turn on **Hidden files** in that tab. The server sends them only

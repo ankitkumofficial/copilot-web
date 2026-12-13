@@ -14652,8 +14652,9 @@ test("current changes lists only the files this conversation edited, while all c
 
   const rowKeys = `Array.from(document.querySelectorAll("#changes-list [role=option]")).map((row) => row.dataset.key)`;
   await waitFor(`${rowKeys}.length === 2`);
-  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".repository-tab")).slice(0, 3).map((tab) => tab.textContent)`), [
-    "Files", "Current changes", "All changes"
+  // The tabs show only icons, so each name is its aria-label.
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".repository-tab")).slice(0, 3).map((tab) => [tab.getAttribute("aria-label"), tab.textContent.trim(), Boolean(tab.querySelector("svg"))])`), [
+    ["Files", "", true], ["Current changes", "", true], ["All changes", "", true]
   ]);
   assert.deepEqual(await evaluate(rowKeys), ["unstaged:edited.txt", "unstaged:other.txt"]);
 
