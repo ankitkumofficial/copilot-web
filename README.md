@@ -675,9 +675,10 @@ retrieve quota, the composer shows a warning in place of the numbers.
 
 Quota is shown in compact form (for example `19.02K / 30K`) followed by the
 credits used today. Today's usage is derived from successive quota readings and
-stored in `~/.copilot-web/quota-daily.json`; it covers the server's local day
-and starts at local midnight, or at the first reading if tracking began later
-that day.
+stored in `~/.copilot-web/quota-daily.json`. Each local day starts at its first
+reading, which shows `+0`; later readings add the increase since the previous
+reading. Usage before that first reading, including overnight usage, is not
+counted.
 
 Hover the quota for a table of used, budget, and left AIC for the account overall,
 today, and to date. Working days are

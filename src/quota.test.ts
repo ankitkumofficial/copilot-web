@@ -24,7 +24,7 @@ test("starts tracking at zero and accumulates usage during the day", () => {
   assert.equal(third.since, morning.toISOString());
 });
 
-test("counts usage since yesterday's last snapshot as today's usage on a new day", () => {
+test("starts a new day at its first reading instead of counting usage since yesterday's last reading", () => {
   const yesterday: DailyQuotaRecord = {
     date: "2026-12-15",
     used: 50,
@@ -32,13 +32,15 @@ test("counts usage since yesterday's last snapshot as today's usage on a new day
     lastUsed: 200,
     resetDate
   };
-  assert.deepEqual(advanceDailyQuota(yesterday, 204, resetDate, morning), {
+  const firstToday = advanceDailyQuota(yesterday, 204, resetDate, morning);
+  assert.deepEqual(firstToday, {
     date: "2026-12-16",
-    used: 4,
-    since: null,
+    used: 0,
+    since: morning.toISOString(),
     lastUsed: 204,
     resetDate
   });
+  assert.equal(advanceDailyQuota(firstToday, 210, resetDate, new Date(2026, 11, 16, 11)).used, 6);
 });
 
 test("handles monthly resets and ignores small decreases", () => {

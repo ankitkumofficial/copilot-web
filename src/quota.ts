@@ -9,7 +9,7 @@ export interface DailyQuotaRecord {
   // Server-local calendar day (YYYY-MM-DD) the usage belongs to.
   date: string;
   used: number;
-  // When tracking started on this day; null means it covers the day since local midnight.
+  // When the day's first reading was taken; null only in records written by an older version.
   since: string | null;
   lastUsed: number;
   resetDate: string | null;
@@ -32,19 +32,25 @@ export function advanceDailyQuota(
   now: Date
 ): DailyQuotaRecord {
   const date = localDate(now);
-  if (!previous) {
-    return { date, used: 0, since: now.toISOString(), lastUsed: used, resetDate };
+  if (!previous || previous.date !== date) {
+    // The day's first reading is the baseline; earlier usage, including overnight, is not counted.
+    return {
+      date,
+      used: 0,
+      since: now.toISOString(),
+      lastUsed: used,
+      resetDate: resetDate ?? previous?.resetDate ?? null
+    };
   }
   const quotaReset = previous.resetDate !== null &&
     resetDate !== null &&
     previous.resetDate !== resetDate;
   // After a quota reset the account counter restarts, so everything used since then is new.
   const delta = quotaReset ? used : Math.max(0, used - previous.lastUsed);
-  const sameDay = previous.date === date;
   return {
     date,
-    used: roundCredits((sameDay ? previous.used : 0) + delta),
-    since: sameDay ? previous.since : null,
+    used: roundCredits(previous.used + delta),
+    since: previous.since,
     lastUsed: used,
     resetDate: resetDate ?? previous.resetDate
   };
