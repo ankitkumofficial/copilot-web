@@ -37,10 +37,12 @@ import {
 import { readRepositoryAgentMetadata } from "./agent-hints.js";
 import {
   applyNativeMessageEvent,
-  branchPointAfterReply,
+  branchPointAtMessage,
   CopilotHistoryReader,
   createNativeMessageCollection,
+  findPersistedReply,
   forkMarkerIndex,
+  forkMarkerText,
   HistoryCursorExpiredError,
   HistoryPager,
   historyPageMaximumBytes,
@@ -51,8 +53,10 @@ import {
   mergePagedHistoryReplayUpdates,
   mergeNativeMessages,
   nativeMessagesFromEvents,
+  replyToolCallIds,
   sessionUsageTotals,
   thoughtChunkText,
+  type BranchTarget,
   type HistoryPage,
   type NativeMessage,
   type NativeMessageCollection
@@ -136,7 +140,9 @@ const maximumPromptAttachments = 10;
 const maximumPromptAttachmentBytes = 8 * 1024 * 1024;
 const maximumPromptAttachmentTotalBytes = 16 * 1024 * 1024;
 const maximumPreviewFileBytes = 2 * 1024 * 1024;
-const maximumSessionTitleLength = 120;
+const maximumSessionTitleLength = 100;
+// Copilot independently enforces the same 100-character limit for sessions.fork names.
+const maximumCopilotSessionNameLength = 100;
 const nativeSessionDeleteTimeoutMs = 60_000;
 const githubQuotaCommandTimeoutMs = 10_000;
 const githubQuotaOutputLimitBytes = 16 * 1024;
@@ -208,6 +214,25 @@ interface BusyPrompt {
   cancelController: AbortController;
   reloadingMcp: boolean;
 }
+
+interface MissingNativeReply {
+  event: JsonObject;
+  streamedMessageId: string | undefined;
+  toolCallIds: string[];
+}
+
+interface NativeReplyRecovery {
+  prompt: BusyPrompt;
+  replies: Set<MissingNativeReply>;
+  timer: NodeJS.Timeout | undefined;
+  reading: boolean;
+  remainingReads: number;
+  finished: boolean;
+}
+
+const nativeReplyDebounceMs = 40;
+const nativeReplyRecoveryDelays = [500, 150, nativeReplyDebounceMs];
+const maximumMissingNativeReplies = 16;
 
 interface NativeHistoryRead {
   promise: Promise<JsonObject[]>;
@@ -1089,17 +1114,57 @@ async function saveSessionBranches(filePath: string, branches: SessionBranches):
 }
 
 const branchRefusalMessages = {
-  missing: "This reply is not saved yet. Try again in a moment.",
-  "tool-calls": "Only a final Copilot reply can start a separate conversation.",
+  missing: "This message is not saved yet. Try again in a moment.",
+  "tool-pending": "Copilot is still running a tool for this reply. Try again when it finishes.",
   unfinished: "Wait for this reply to finish before starting a separate conversation.",
-  untracked: "This reply's history cannot be branched."
+  untracked: "This point in the conversation history cannot be branched."
 } as const;
+
+function parseBranchTarget(body: JsonObject): BranchTarget {
+  const validMessageId = (id: unknown): id is string => typeof id === "string" && id.length > 0 && id.length <= 200;
+  if (body.selection !== undefined) {
+    if (!isRecord(body.selection) || body.messageId !== undefined) {
+      throw new HttpError(400, "Provide one conversation branch target");
+    }
+    const anchor = body.selection.anchor;
+    if (anchor === undefined) {
+      return { kind: "selection" };
+    }
+    if (!isRecord(anchor) || !validMessageId(anchor.messageId) || (anchor.role !== "user" && anchor.role !== "assistant")) {
+      throw new HttpError(400, "The selection anchor must identify a user message or Copilot reply");
+    }
+    return { kind: "selection", anchor: { messageId: anchor.messageId, role: anchor.role } };
+  }
+  if (!validMessageId(body.messageId)) {
+    throw new HttpError(400, "Reply id must be a non-empty string");
+  }
+  return { kind: "reply", messageId: body.messageId };
+}
 
 function branchTitle(title: string): string {
   const name = `Branch of ${normalizeSessionTitle(title)}`;
-  return name.length > maximumSessionTitleLength
-    ? `${name.slice(0, maximumSessionTitleLength - 1)}…`
-    : name;
+  return truncateWithEllipsis(name, maximumSessionTitleLength);
+}
+
+function branchSessionName(title: string): string {
+  return truncateWithEllipsis(
+    branchTitle(title).replaceAll('"', "'"),
+    maximumCopilotSessionNameLength
+  );
+}
+
+function truncateWithEllipsis(value: string, maximumLength: number): string {
+  if (value.length <= maximumLength) {
+    return value;
+  }
+  let truncated = "";
+  for (const character of value) {
+    if (truncated.length + character.length > maximumLength - 1) {
+      break;
+    }
+    truncated += character;
+  }
+  return `${truncated.trimEnd()}…`;
 }
 
 const repositoryRecordFields = ["choice", "automaticRoot", "suggestedRoot", "followRoot"] as const;
@@ -1738,6 +1803,7 @@ async function main(): Promise<void> {
   const fallbackReplayTails = new Map<string, JsonObject[]>();
   const busySessions = new Map<string, BusyPrompt>();
   const nativeMessageStates = new Map<string, NativeMessageCollection>();
+  const nativeReplyRecoveries = new Map<string, NativeReplyRecovery>();
   const nativePipelineModes = new Map<string, boolean>();
   const nativeHistoryReads = new Map<string, NativeHistoryRead>();
   const pagedHistoryBuffers = new Map<string, Set<Map<string, NativeMessage>>>();
@@ -1745,6 +1811,7 @@ async function main(): Promise<void> {
   const deletingSessions = new Set<string>();
   const deletedSessions = new Set<string>();
   const branchesInFlight = new Set<string>();
+  const tailForksInFlight = new Map<string, Promise<void>>();
   const activeSessionOperations = new Map<string, number>();
   const configuringSessions = new Map<string, number>();
   const sessionOperationWaiters = new Map<string, Set<() => void>>();
@@ -2120,7 +2187,13 @@ async function main(): Promise<void> {
     const replayMessages = activityNativeMessages.length > 0
       ? mergeNativeMessages([], [], [...nativeMessages, ...activityNativeMessages])
       : nativeMessages;
-    const cachedReplay = sessionReplayCache.get(sessionId) ?? [];
+    const forkMarkers = new Set(page.events.map(forkMarkerText).filter((text) => text !== undefined));
+    const replay = sessionReplayCache.get(sessionId) ?? [];
+    // ACP replays the journal's fork notice as an assistant message; the branch banner already shows the origin.
+    const cachedReplay = forkMarkers.size === 0 ? replay : replay.filter(({ update }) => (
+      !isRecord(update) || update.sessionUpdate !== "agent_message_chunk" ||
+      !isRecord(update.content) || typeof update.content.text !== "string" || !forkMarkers.has(update.content.text)
+    ));
     const useCompleteReplay = includeReplay && cachedReplay.length > 0 &&
       !page.hasMore && !truncatedReplays.has(sessionId) &&
       Buffer.byteLength(JSON.stringify({ cachedReplay, nativeMessages: replayMessages })) <= historyPageMaximumBytes;
@@ -2188,6 +2261,130 @@ async function main(): Promise<void> {
       nativeMessageStates.set(sessionId, state);
     }
     return state;
+  };
+
+  const publishNativeMessageEvent = (
+    sessionId: string,
+    event: JsonObject,
+    prompt: BusyPrompt | undefined,
+    historyRecovered = false
+  ): void => {
+    // Live ACP session events omit the event id; persisted history keeps it.
+    const liveEventId = typeof event.id === "string" && event.id
+      ? undefined
+      : `live:${randomBytes(12).toString("hex")}`;
+    const nativeEvent = hydrateAttachmentEvent(event, (id) => prompt?.attachments?.get(id));
+    const message = applyNativeMessageEvent(nativeMessageState(sessionId), nativeEvent, {
+      ...(prompt?.clientPromptId ? { clientPromptId: prompt.clientPromptId } : {}),
+      ...(liveEventId ? { liveEventId } : {})
+    });
+    if (!message) {
+      return;
+    }
+    trimNativeState(sessionId);
+    for (const buffer of pagedHistoryBuffers.get(sessionId) ?? []) {
+      buffer.set(`${message.role}:${message.messageId}`, message);
+    }
+    if (prompt && (!historyRecovered || busySessions.get(sessionId) === prompt)) {
+      if (message.role === "user") {
+        prompt.nativeUserMessageId = message.messageId;
+        prompt.lastVisibleNativeMessageId = message.messageId;
+      } else if (message.content.trim().length > 0) {
+        prompt.nativeAssistantHasContent = true;
+        if (!historyRecovered) {
+          prompt.lastVisibleNativeMessageId = message.messageId;
+        }
+        prompt.acpAssistantUpdates = [];
+      }
+    }
+    // Loads merge buffered events with their snapshot; other clients still need the live update.
+    nativeHistoryReads.get(sessionId)?.bufferedEvents.push(
+      liveEventId ? { ...nativeEvent, id: liveEventId } : nativeEvent
+    );
+    nativePipelineModes.set(sessionId, true);
+    publish("native-message", {
+      ...message, sessionId, updateSequence: ++updateSequence,
+      ...(historyRecovered ? { historyRecovered } : {})
+    }, sessionId);
+  };
+
+  const discardNativeReplyRecovery = (sessionId: string): void => {
+    clearTimeout(nativeReplyRecoveries.get(sessionId)?.timer);
+    nativeReplyRecoveries.delete(sessionId);
+  };
+
+  function scheduleNativeReplyRecovery(sessionId: string, recovery: NativeReplyRecovery, reads = 0): void {
+    recovery.remainingReads = Math.max(reads, recovery.remainingReads);
+    const delay = nativeReplyRecoveryDelays[recovery.remainingReads - 1];
+    if (recovery.reading || recovery.timer || delay === undefined) {
+      return;
+    }
+    recovery.timer = setTimeout(() => {
+      recovery.timer = undefined;
+      recovery.remainingReads -= 1;
+      recovery.reading = true;
+      const replies = [...recovery.replies];
+      void copilotHistory.readRecentEvents(sessionId).then((events) => {
+        if (nativeReplyRecoveries.get(sessionId) !== recovery || deletedSessions.has(sessionId)) {
+          return;
+        }
+        for (const reply of replies) {
+          const saved = findPersistedReply(events, reply.event, reply.streamedMessageId);
+          if (!saved) {
+            continue;
+          }
+          const current = nativeMessageStates.get(sessionId)?.messages.get(`assistant:${saved.messageId}`);
+          if (current?.completion !== "completed") {
+            reply.toolCallIds = replyToolCallIds(saved.event);
+            if (!branchPointAtMessage(events, { kind: "reply", messageId: saved.messageId }).ok) {
+              continue;
+            }
+            publishNativeMessageEvent(sessionId, saved.event, recovery.prompt, true);
+          }
+          recovery.replies.delete(reply);
+        }
+      }).catch((error: unknown) => {
+        console.warn(`[history] Unable to reconcile live replies for ${sessionId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`);
+      }).finally(() => {
+        recovery.reading = false;
+        if (nativeReplyRecoveries.get(sessionId) !== recovery) {
+          return;
+        }
+        if (recovery.replies.size === 0) {
+          discardNativeReplyRecovery(sessionId);
+        } else if (recovery.finished && recovery.remainingReads === 0) {
+          console.warn(`[history] Could not verify ${recovery.replies.size} live reply event(s) in recent history for ${sessionId}`);
+          discardNativeReplyRecovery(sessionId);
+        } else {
+          scheduleNativeReplyRecovery(sessionId, recovery);
+        }
+      });
+    }, recovery.finished ? nativeReplyDebounceMs : delay);
+    recovery.timer.unref();
+  }
+
+  const recoverNativeReply = (sessionId: string, event: JsonObject, prompt: BusyPrompt): void => {
+    let recovery = nativeReplyRecoveries.get(sessionId);
+    if (recovery?.prompt !== prompt) {
+      discardNativeReplyRecovery(sessionId);
+      recovery = { prompt, replies: new Set(), timer: undefined, reading: false, remainingReads: 0, finished: false };
+      nativeReplyRecoveries.set(sessionId, recovery);
+    }
+    const first = recovery.replies.values().next().value;
+    if (recovery.replies.size >= maximumMissingNativeReplies && first) {
+      recovery.replies.delete(first);
+    }
+    const visibleId = prompt.lastVisibleNativeMessageId;
+    const streamed = visibleId === undefined ? undefined
+      : nativeMessageStates.get(sessionId)?.messages.get(`assistant:${visibleId}`);
+    recovery.replies.add({
+      event,
+      streamedMessageId: streamed?.completion === "streaming" ? visibleId : undefined,
+      toolCallIds: replyToolCallIds(event)
+    });
+    scheduleNativeReplyRecovery(sessionId, recovery, nativeReplyRecoveryDelays.length);
   };
 
   const startNativeHistoryRead = (sessionId: string): NativeHistoryReadHandle | undefined => {
@@ -2563,43 +2760,82 @@ async function main(): Promise<void> {
     };
   };
 
-  // Forks the source at the end of the chosen reply's turn, then gives the branch the source's local state.
-  const createSessionBranch = async (source: SessionInfo, messageId: string) => {
+  const createSessionBranch = async (source: SessionInfo, target: BranchTarget) => {
+    const sourceId = source.sessionId;
     const detail = (error: unknown): string => error instanceof Error ? error.message : String(error);
-    const events = await copilotHistory.readEvents(source.sessionId, () => true).catch((error: unknown) => {
-      throw new HttpError(502, `Unable to read conversation history: ${detail(error)}`);
-    });
-    const point = branchPointAfterReply(events, messageId);
-    if (!point.ok) {
-      throw new HttpError(409, branchRefusalMessages[point.reason]);
-    }
-    const name = branchTitle(source.title ?? "Conversation");
-    const boundaryIndex = point.toEventId === undefined
-      ? events.length
-      : events.findIndex((event) => event.id === point.toEventId);
-    if (boundaryIndex < 0) {
-      throw new HttpError(409, branchRefusalMessages.untracked);
-    }
+    const readBranchPoint = async () => {
+      const events = await copilotHistory.readEvents(sourceId, () => true).catch((error: unknown) => {
+        throw new HttpError(502, `Unable to read conversation history: ${detail(error)}`);
+      });
+      const point = branchPointAtMessage(events, target);
+      if (!point.ok) {
+        throw new HttpError(409, branchRefusalMessages[point.reason]);
+      }
+      return { events: events.slice(0, point.eventCount), toEventId: point.toEventId };
+    };
+    const title = branchTitle(source.title ?? "Conversation");
+    const name = branchSessionName(source.title ?? "Conversation");
+    const forkAt = async ({ events, toEventId }: Awaited<ReturnType<typeof readBranchPoint>>) => {
+      const fork = await copilotHistory.forkSession({
+        sessionId: sourceId,
+        ...(toEventId === undefined ? {} : { toEventId }),
+        name
+      }).catch((error: unknown) => {
+        throw new HttpError(502, `Unable to create the conversation branch: ${detail(error)}`);
+      });
+      if (!validSessionId(fork.sessionId) || fork.sessionId === sourceId) {
+        throw new HttpError(502, "Copilot returned an invalid conversation branch id");
+      }
+      if (toEventId === undefined) {
+        // A separate CLI process can still append to an unlocked tail. Check the actual copy before publishing it.
+        try {
+          const copied = await copilotHistory.readEvents(fork.sessionId, () => true);
+          const extra = copied.slice(events.length);
+          if (!events.every((event, index) => event.id === copied[index]?.id && event.type === copied[index]?.type) ||
+              (extra.length > 0 && (extra.length !== 1 || forkMarkerIndex(extra) !== 0))) {
+            throw new HttpError(409, "Conversation history changed while it was being branched. Try again.");
+          }
+        } catch (error) {
+          try {
+            await deleteSessionWithCopilotSdkOrNativeCli(
+              await findCopilotSdkPath(), copilotCommand, copilotExecutable, projectsDirectory, fork.sessionId, allowAll
+            );
+          } catch (cleanupError) {
+            throw new HttpError(502, `Unable to verify the branch (${detail(error)}) or discard it: ${detail(cleanupError)}`);
+          }
+          throw error instanceof HttpError
+            ? error
+            : new HttpError(502, `Unable to verify the conversation branch: ${detail(error)}`);
+        }
+      }
+      return { fork, events };
+    };
+    const forkTail = async () => {
+      if (tailForksInFlight.has(sourceId)) {
+        throw new HttpError(409, "This conversation is already being branched. Try again in a moment.");
+      }
+      // Re-read under the prompt-start guard; a prompt may have finished during the first read.
+      const pending = readBranchPoint().then(forkAt);
+      tailForksInFlight.set(sourceId, pending.then(() => undefined, () => undefined));
+      try {
+        return await pending;
+      } finally {
+        tailForksInFlight.delete(sourceId);
+      }
+    };
+    const initial = await readBranchPoint();
+    const { fork, events } = await (initial.toEventId === undefined ? forkTail() : forkAt(initial));
     // The CLI carries this total into the branch, so the branch's own spend is measured from it.
-    const copiedUsage = sessionUsageTotals(events.slice(0, boundaryIndex));
+    const copiedUsage = sessionUsageTotals(events);
     const inheritedNanoAiu = copiedUsage.totalNanoAiu ?? 0;
-    const fork = await copilotHistory.forkSession({
-      sessionId: source.sessionId,
-      ...(point.toEventId === undefined ? {} : { toEventId: point.toEventId }),
-      name
-    }).catch((error: unknown) => {
-      throw new HttpError(502, `Unable to create the conversation branch: ${detail(error)}`);
-    });
     const branchId = fork.sessionId;
-    if (!validSessionId(branchId) || branchId === source.sessionId) {
-      throw new HttpError(502, "Copilot returned an invalid conversation branch id");
-    }
 
     const createdAt = new Date().toISOString();
     const persistenceWarnings: string[] = [];
     const copyState = (label: string, copy: () => Promise<void>): Promise<void> => copy().catch((error: unknown) => {
       persistenceWarnings.push(`${label}: ${detail(error)}`);
     });
+    await copyState("conversation title", () => persistSessionTitleOverride(branchId, title));
     await copyState("attachments", () => attachmentStore.copySession(source.sessionId, branchId));
     const record = repositoryRecords.get(source.sessionId);
     if (record !== undefined) {
@@ -2614,7 +2850,8 @@ async function main(): Promise<void> {
     const branchSession: SessionInfo = {
       sessionId: branchId,
       cwd: source.cwd,
-      title: fork.name ?? name,
+      title,
+      customTitle: title,
       branchOf: branchOfView(branch)
     };
     deletedSessions.delete(branchId);
@@ -2654,6 +2891,7 @@ async function main(): Promise<void> {
     truncatedReplays.delete(previousSessionId);
     legacyReplaySessions.delete(previousSessionId);
     nativeMessageStates.delete(previousSessionId);
+    discardNativeReplyRecovery(previousSessionId);
     nativePipelineModes.delete(previousSessionId);
     nativePipelineModes.set(setup.sessionId, copilotHistory.available);
     completeLiveHistories.delete(previousSessionId);
@@ -2802,6 +3040,14 @@ async function main(): Promise<void> {
     }
     if (sessionId && update && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
       observeFileEdit(sessionId, (edits) => observeToolUpdate(edits, update));
+      if (update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {
+        const recovery = nativeReplyRecoveries.get(sessionId);
+        const toolCallId = update.toolCallId;
+        if (recovery && typeof toolCallId === "string" &&
+            [...recovery.replies].some((reply) => reply.toolCallIds.includes(toolCallId))) {
+          scheduleNativeReplyRecovery(sessionId, recovery, nativeReplyRecoveryDelays.length);
+        }
+      }
     }
     if (
       sessionId &&
@@ -2865,53 +3111,17 @@ async function main(): Promise<void> {
       const busyPrompt = busySessions.get(sessionId);
       const eventData = isRecord(event.params.data) ? event.params.data : undefined;
       if (typeof eventData?.messageId !== "string" || !eventData.messageId) {
-        console.warn(
-          `[history] Ignoring ${String(event.params.type)} event for ${sessionId}: native message id is missing`
-        );
-        return;
-      }
-      // Live ACP session events omit the event id; persisted history keeps it.
-      const liveEventId = typeof event.params.id === "string" && event.params.id
-        ? undefined
-        : `live:${randomBytes(12).toString("hex")}`;
-      const nativeEvent = hydrateAttachmentEvent(
-        event.params,
-        (id) => busyPrompt?.attachments?.get(id)
-      );
-      const nativeMessage = applyNativeMessageEvent(
-        nativeMessageState(sessionId),
-        nativeEvent,
-        {
-          ...(busyPrompt?.clientPromptId ? { clientPromptId: busyPrompt.clientPromptId } : {}),
-          ...(liveEventId ? { liveEventId } : {})
+        if (event.params.type === "assistant.message" && busyPrompt && copilotHistory.branchingAvailable) {
+          console.warn(`[history] Reconciling assistant.message for ${sessionId}: native message id is missing`);
+          recoverNativeReply(sessionId, event.params, busyPrompt);
+        } else {
+          console.warn(
+            `[history] Ignoring ${String(event.params.type)} event for ${sessionId}: native message id is missing`
+          );
         }
-      );
-      if (!nativeMessage) {
         return;
       }
-      trimNativeState(sessionId);
-      for (const buffer of pagedHistoryBuffers.get(sessionId) ?? []) {
-        buffer.set(`${nativeMessage.role}:${nativeMessage.messageId}`, nativeMessage);
-      }
-      if (nativeMessage.role === "user" && busyPrompt) {
-        busyPrompt.nativeUserMessageId = nativeMessage.messageId;
-        busyPrompt.lastVisibleNativeMessageId = nativeMessage.messageId;
-      }
-      if (
-        nativeMessage.role === "assistant" &&
-        nativeMessage.content.trim().length > 0 &&
-        busyPrompt
-      ) {
-        busyPrompt.nativeAssistantHasContent = true;
-        busyPrompt.lastVisibleNativeMessageId = nativeMessage.messageId;
-        busyPrompt.acpAssistantUpdates = [];
-      }
-      // Loads merge buffered events with their snapshot; other clients still need the live update.
-      nativeHistoryReads.get(sessionId)?.bufferedEvents.push(
-        liveEventId ? { ...nativeEvent, id: liveEventId } : nativeEvent
-      );
-      nativePipelineModes.set(sessionId, true);
-      publish("native-message", { ...nativeMessage, sessionId, updateSequence: ++updateSequence }, sessionId);
+      publishNativeMessageEvent(sessionId, event.params, busyPrompt);
       return;
     }
     // ACP thought chunks drive the Reasoning panel; the raw native reasoning events are redundant.
@@ -3489,6 +3699,7 @@ async function main(): Promise<void> {
         sessionCache.delete(sessionId);
         sessionReplayCache.delete(sessionId);
         nativeMessageStates.delete(sessionId);
+        discardNativeReplyRecovery(sessionId);
         sessionFileEdits.delete(sessionId);
         historyPager.forget(sessionId);
         truncatedReplays.delete(sessionId);
@@ -3589,23 +3800,17 @@ async function main(): Promise<void> {
 
     if (request.method === "POST" && subroute === "branch") {
       const body = await readJsonBody(request);
-      const messageId = body.messageId;
-      if (typeof messageId !== "string" || messageId.length === 0 || messageId.length > 200) {
-        throw new HttpError(400, "Reply id must be a non-empty string");
-      }
+      const target = parseBranchTarget(body);
       if (!copilotHistory.branchingAvailable) {
         throw new HttpError(409, "This Copilot CLI does not support branching conversations");
       }
-      if (busySessions.has(sessionId)) {
-        throw new HttpError(409, "Wait for Copilot to finish before branching this conversation");
-      }
-      const inFlightKey = `${sessionId}\n${messageId}`;
+      const inFlightKey = `${sessionId}\n${JSON.stringify(target)}`;
       if (branchesInFlight.has(inFlightKey)) {
-        throw new HttpError(409, "This reply is already being branched");
+        throw new HttpError(409, "This point in the conversation is already being branched");
       }
       branchesInFlight.add(inFlightKey);
       try {
-        const result = await withSessionOperation(sessionId, () => createSessionBranch(session, messageId));
+        const result = await withSessionOperation(sessionId, () => createSessionBranch(session, target));
         jsonResponse(response, 201, result);
       } finally {
         branchesInFlight.delete(inFlightKey);
@@ -3946,6 +4151,9 @@ async function main(): Promise<void> {
     if (request.method === "POST" && subroute === "messages") {
       const body = await readJsonBody(request);
       const result = await runRequestOnce(request, body, async () => {
+        for (let fork = tailForksInFlight.get(sessionId); fork; fork = tailForksInFlight.get(sessionId)) {
+          await fork;
+        }
         if (configuringSessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is currently updating its settings");
         }
@@ -4097,6 +4305,11 @@ async function main(): Promise<void> {
               }
             }
             busySessions.delete(sessionId);
+            const recovery = nativeReplyRecoveries.get(sessionId);
+            if (recovery?.prompt === busyPrompt) {
+              recovery.finished = true;
+              scheduleNativeReplyRecovery(sessionId, recovery, 1);
+            }
           }
           touchSessionActivity(sessionId);
           const completion: JsonObject = {
@@ -4313,6 +4526,9 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`\nReceived ${signal}; stopping ${defaultBrandName}`);
     clearInterval(heartbeat);
+    for (const sessionId of nativeReplyRecoveries.keys()) {
+      discardNativeReplyRecovery(sessionId);
+    }
     for (const client of sseClients) {
       client.response.end();
     }

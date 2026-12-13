@@ -6,9 +6,10 @@ import test from "node:test";
 
 import {
   applyNativeMessageEvent,
-  branchPointAfterReply,
+  branchPointAtMessage,
   CopilotHistoryReader,
   createNativeMessageCollection,
+  findPersistedReply,
   forkMarkerIndex,
   HistoryCursorExpiredError,
   HistoryPager,
@@ -1098,28 +1099,93 @@ const branchingConversation: JsonObject[] = [
   { id: "event-usage", type: "session.usage_checkpoint", data: {} }
 ];
 
-test("branches after the end of a final reply's turn", () => {
-  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-final"), {
-    ok: true,
-    toEventId: "event-usage"
+test("recovers a missing message ID from the stream ID or matching tool call, not reply text alone", () => {
+  const liveReply = { type: "assistant.message", data: { content: "Checking" } };
+  const reply = branchingConversation[2];
+  assert.deepEqual(findPersistedReply(branchingConversation, liveReply, "message-tool"), {
+    event: reply, messageId: "message-tool"
   });
-  assert.deepEqual(branchPointAfterReply(branchingConversation.slice(0, 8), "message-final"), { ok: true });
+  assert.deepEqual(findPersistedReply(branchingConversation, {
+    ...liveReply, data: { ...liveReply.data, toolRequests: [{ toolCallId: "call-1" }] }
+  }, undefined), { event: reply, messageId: "message-tool" });
+  assert.equal(findPersistedReply(branchingConversation, liveReply, undefined), undefined);
 });
 
-test("refuses replies that requested tools, were not persisted, or whose turn has not ended", () => {
-  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-tool"), {
-    ok: false,
-    reason: "tool-calls"
+test("does not recover ambiguous replies with the same turn and text", () => {
+  const liveReply = { type: "assistant.message", data: { content: "Checking", turnId: "turn" } };
+  const replies = ["first", "second"].map((id) => ({
+    ...liveReply, id, data: { ...liveReply.data, messageId: id }
+  }));
+  assert.equal(findPersistedReply(replies, liveReply, undefined), undefined);
+});
+
+test("branches after the end of a final reply's turn", () => {
+  const target = { kind: "reply", messageId: "message-final" } as const;
+  assert.deepEqual(branchPointAtMessage(branchingConversation, target), {
+    ok: true,
+    eventCount: 8,
+    toEventId: "event-usage"
   });
-  assert.deepEqual(branchPointAfterReply(branchingConversation, "message-unknown"), {
+  assert.deepEqual(branchPointAtMessage(branchingConversation.slice(0, 8), target), { ok: true, eventCount: 8 });
+});
+
+test("branches a reply that requested tools once its tool results are saved", () => {
+  const target = { kind: "reply", messageId: "message-tool" } as const;
+  assert.deepEqual(branchPointAtMessage(branchingConversation, target), {
+    ok: true,
+    eventCount: 5,
+    toEventId: "event-turn-2"
+  });
+  assert.deepEqual(
+    branchPointAtMessage(branchingConversation.filter((event) => event.id !== "event-tool-done"), target),
+    { ok: false, reason: "tool-pending" }
+  );
+});
+
+test("keeps a saved tool result without copying a later reply in the same turn", () => {
+  const [user, turn, reply, toolDone, turnEnd] = branchingConversation;
+  assert.ok(user && turn && reply && toolDone && turnEnd);
+  const next = {
+    id: "event-next-start", type: "assistant.message_start", data: { messageId: "message-next" }
+  };
+  const events = [user, turn, reply, toolDone, next, {
+    id: "event-next-reply", type: "assistant.message", data: { messageId: "message-next" }
+  }, turnEnd];
+  assert.deepEqual(branchPointAtMessage(events, { kind: "reply", messageId: "message-tool" }), {
+    ok: true, eventCount: 4, toEventId: "event-next-start"
+  });
+  assert.deepEqual(branchPointAtMessage([user, turn, reply, turnEnd, toolDone, next], {
+    kind: "reply", messageId: "message-tool"
+  }), { ok: true, eventCount: 5, toEventId: "event-next-start" });
+});
+
+test("refuses replies that were not persisted or are still streaming", () => {
+  assert.deepEqual(branchPointAtMessage(branchingConversation, { kind: "reply", messageId: "message-unknown" }), {
     ok: false,
     reason: "missing"
   });
   const unfinished = [
-    ...branchingConversation.slice(0, 7),
+    ...branchingConversation.slice(0, 6),
+    { id: "event-final-delta", type: "assistant.message_delta", data: { messageId: "message-final" } },
     { id: "event-subagent-end", type: "assistant.turn_end", data: { turnId: "turn-2", parentToolCallId: "call-9" } }
   ];
-  assert.deepEqual(branchPointAfterReply(unfinished, "message-final"), { ok: false, reason: "unfinished" });
+  assert.deepEqual(
+    branchPointAtMessage(unfinished, { kind: "reply", messageId: "message-final" }),
+    { ok: false, reason: "unfinished" }
+  );
+});
+
+test("branches selections from the selected user message or before an unfinished reply", () => {
+  const sessionStart = { id: "session-start", type: "session.start", data: {} };
+  assert.deepEqual(branchPointAtMessage([sessionStart, ...branchingConversation], {
+    kind: "selection"
+  }), { ok: true, eventCount: 1, toEventId: "event-user" });
+  assert.deepEqual(branchPointAtMessage(branchingConversation, {
+    kind: "selection", anchor: { role: "user", messageId: "message-user" }
+  }), { ok: true, eventCount: 1, toEventId: "event-turn-1" });
+  assert.deepEqual(branchPointAtMessage(branchingConversation.filter((event) => event.id !== "event-tool-done"), {
+    kind: "selection", anchor: { role: "assistant", messageId: "message-tool" }
+  }), { ok: true, eventCount: 1, toEventId: "event-turn-1" });
 });
 
 test("totals persisted usage by restating each checkpoint and adding each call's record", () => {

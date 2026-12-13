@@ -107,6 +107,14 @@
             <span>Ask Copilot</span>
           </button>
           <button
+            id="ask-branch-selection"
+            class="ask-branch-selection selection-action"
+            type="button"
+            aria-label="Ask about this selection in a separate conversation"
+            title="Start a separate conversation from this selection"
+            hidden
+          ></button>
+          <button
             id="speak-selection-en"
             class="speak-selection selection-action"
             type="button"
@@ -573,7 +581,7 @@
         <h2 id="rename-title">Rename conversation</h2>
         <label class="rename-field" for="rename-input">
           <span>Conversation title</span>
-          <input id="rename-input" class="rename-input" type="text" maxlength="120" autocomplete="off" required>
+          <input id="rename-input" class="rename-input" type="text" maxlength="100" autocomplete="off" required>
         </label>
         <div class="rename-dialog-actions">
           <button class="secondary-button" value="cancel" type="submit" formnovalidate>Cancel</button>

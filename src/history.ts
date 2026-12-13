@@ -371,7 +371,7 @@ export class HistoryPager {
         if (page.hasMore && (!page.cursor || page.cursor === previousCursor)) {
           throw new Error("Copilot returned an invalid backward-history cursor");
         }
-        snapshot.pending = page.events.filter(isHistoryEvent);
+        snapshot.pending = page.events.filter((event) => isHistoryEvent(event) || isForkMarker(event));
         snapshot.sourceCursor = page.cursor;
         snapshot.hasMore = page.hasMore;
         reads += 1;
@@ -891,6 +891,14 @@ export class CopilotHistoryReader {
     return this.currentPageReader()(request);
   }
 
+  public async readRecentEvents(sessionId: string): Promise<JsonObject[]> {
+    const page = parsePersistedEventsPage(await this.readPage({ sessionId, direction: "backward", max: 64 }));
+    if (page.cursorStatus === "expired") {
+      throw new HistoryCursorExpiredError();
+    }
+    return page.events;
+  }
+
   public async forkSession(request: SessionsForkRequest): Promise<SessionForkResult> {
     if (!this.ready || !this.client) {
       throw new Error(this.failure ?? "Copilot conversation branching is unavailable");
@@ -951,56 +959,97 @@ export function isRootAgentMessageEvent(event: JsonObject): boolean {
   return true;
 }
 
-export type BranchPoint =
-  | { ok: true; toEventId?: string }
-  | { ok: false; reason: "missing" | "tool-calls" | "unfinished" | "untracked" };
+export type BranchTarget =
+  | { kind: "reply"; messageId: string }
+  | { kind: "selection"; anchor?: { messageId: string; role: NativeMessage["role"] } };
 
-// A branch keeps every event up to the end of the reply's own turn, so its tool calls have their results.
-// The returned toEventId is the next event after that turn; without one, the branch keeps all events.
-export function branchPointAfterReply(events: readonly JsonObject[], messageId: string): BranchPoint {
-  let replyIndex = -1;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
+export type BranchPoint =
+  | { ok: true; eventCount: number; toEventId?: string }
+  | { ok: false; reason: "missing" | "tool-pending" | "unfinished" | "untracked" };
+
+export function branchPointAtMessage(events: readonly JsonObject[], target: BranchTarget): BranchPoint {
+  const cutBefore = (eventCount: number): BranchPoint => {
+    const next = events[eventCount];
+    if (eventCount === 0) {
+      return { ok: false, reason: "untracked" };
+    }
+    if (!next) {
+      return { ok: true, eventCount };
+    }
+    return typeof next.id === "string" && next.id.length > 0
+      ? { ok: true, eventCount, toEventId: next.id }
+      : { ok: false, reason: "untracked" };
+  };
+  const anchor = target.kind === "reply" ? { messageId: target.messageId, role: "assistant" } : target.anchor;
+  if (!anchor) {
+    // A selection without a persisted message anchor can carry its quotation, but no chat history.
+    return events[0]?.type === "session.start" ? cutBefore(1) : { ok: false, reason: "untracked" };
+  }
+  const matches = (event: JsonObject): boolean => (
+    isNativeMessageEvent(event) && isRootAgentMessageEvent(event) &&
+    (event.type === "user.message") === (anchor.role === "user") &&
+    eventData(event).messageId === anchor.messageId
+  );
+  const firstIndex = events.findIndex(matches);
+  if (firstIndex < 0) {
+    return { ok: false, reason: "missing" };
+  }
+  if (anchor.role === "user") {
+    return cutBefore(firstIndex + 1);
+  }
+
+  let turnStart = -1;
+  for (let index = firstIndex - 1; index >= 0; index -= 1) {
     const event = events[index];
-    if (
-      event?.type === "assistant.message" &&
-      isRootAgentMessageEvent(event) &&
-      isRecord(event.data) &&
-      event.data.messageId === messageId
-    ) {
-      replyIndex = index;
+    if (!event || !isRootAgentMessageEvent(event)) {
+      continue;
+    }
+    if (event.type === "assistant.turn_start") {
+      turnStart = index;
+      break;
+    }
+    if (event.type === "assistant.turn_end" || event.type === "user.message") {
       break;
     }
   }
-  if (replyIndex < 0) {
-    return { ok: false, reason: "missing" };
-  }
-  const replyData = eventData(events[replyIndex] ?? {});
-  if (Array.isArray(replyData.toolRequests) && replyData.toolRequests.length > 0) {
-    return { ok: false, reason: "tool-calls" };
+  const beforeReply = (reason: "unfinished" | "tool-pending"): BranchPoint => {
+    if (target.kind === "reply") {
+      return { ok: false, reason };
+    }
+    const earlierReplyInTurn = turnStart >= 0 && events.slice(turnStart + 1, firstIndex)
+      .some((event) => event.type === "assistant.message" && isRootAgentMessageEvent(event));
+    return cutBefore(turnStart >= 0 && !earlierReplyInTurn ? turnStart : firstIndex);
+  };
+  const nextReplyOrTurn = events.findIndex((event, index) => (
+    index > firstIndex && isRootAgentMessageEvent(event) &&
+    (event.type === "assistant.turn_start" || (isNativeMessageEvent(event) && !matches(event)))
+  ));
+  const limit = nextReplyOrTurn < 0 ? events.length : nextReplyOrTurn;
+  const replyIndex = events.findIndex((event, index) => (
+    index >= firstIndex && index < limit && event.type === "assistant.message" && matches(event)
+  ));
+  const reply = events[replyIndex];
+  if (!reply) {
+    return beforeReply("unfinished");
   }
 
-  const turnStart = events.slice(0, replyIndex).reverse().find((event) => (
-    event.type === "assistant.turn_start" && isRootAgentMessageEvent(event)
-  ));
-  const turnId = turnStart === undefined ? undefined : eventData(turnStart).turnId;
-  const turnEndIndex = events.findIndex((event, index) => (
-    index > replyIndex &&
-    event.type === "assistant.turn_end" &&
-    isRootAgentMessageEvent(event) &&
-    (turnId === undefined || eventData(event).turnId === turnId)
-  ));
-  if (turnEndIndex < 0) {
-    return { ok: false, reason: "unfinished" };
+  const outstandingTools = new Set(toolCallIds(eventData(reply).toolRequests));
+  const turnId = turnStart < 0 ? undefined : eventData(events[turnStart] ?? {}).turnId;
+  let lastIncluded = replyIndex;
+  for (let index = replyIndex + 1; index < limit; index += 1) {
+    const event = events[index];
+    if (!event || !isRootAgentMessageEvent(event)) {
+      continue;
+    }
+    const data = eventData(event);
+    if (
+      (event.type === "assistant.turn_end" && (turnId === undefined || data.turnId === turnId)) ||
+      (event.type === "tool.execution_complete" && typeof data.toolCallId === "string" && outstandingTools.delete(data.toolCallId))
+    ) {
+      lastIncluded = index;
+    }
   }
-
-  const next = events[turnEndIndex + 1];
-  if (next === undefined) {
-    return { ok: true };
-  }
-  if (typeof next.id !== "string" || next.id.length === 0) {
-    return { ok: false, reason: "untracked" };
-  }
-  return { ok: true, toEventId: next.id };
+  return outstandingTools.size === 0 ? cutBefore(lastIncluded + 1) : beforeReply("tool-pending");
 }
 
 function eventData(event: JsonObject): JsonObject {
@@ -1044,7 +1093,16 @@ export function sessionUsageTotals(events: readonly JsonObject[]): SessionUsageT
 
 // The Copilot CLI writes a fork info event directly after the history it copied.
 export function forkMarkerIndex(events: readonly JsonObject[]): number {
-  return events.findIndex((event) => event.type === "session.info" && eventData(event).infoType === "fork");
+  return events.findIndex(isForkMarker);
+}
+
+function isForkMarker(event: JsonObject): boolean {
+  return event.type === "session.info" && eventData(event).infoType === "fork";
+}
+
+export function forkMarkerText(event: JsonObject): string | undefined {
+  const text = eventData(event).message;
+  return isForkMarker(event) && typeof text === "string" ? text : undefined;
 }
 
 function validTimestamp(value: unknown): value is string {
@@ -1149,6 +1207,42 @@ function toolCallIds(value: unknown): string[] {
       .map((request) => isRecord(request) ? request.toolCallId : undefined)
       .filter((id): id is string => typeof id === "string" && id.length > 0)
     : [];
+}
+
+export function replyToolCallIds(event: JsonObject): string[] {
+  return toolCallIds(eventData(event).toolRequests);
+}
+
+export function findPersistedReply(
+  events: readonly JsonObject[],
+  liveEvent: JsonObject,
+  streamedMessageId: string | undefined
+): { event: JsonObject; messageId: string } | undefined {
+  const live = eventData(liveEvent);
+  const liveTools = new Set(replyToolCallIds(liveEvent));
+  const hasText = typeof live.content === "string" && live.content.length > 0;
+  const matches = events.flatMap((event) => {
+    const saved = eventData(event);
+    if (event.type !== "assistant.message" || !isRootAgentMessageEvent(event) ||
+        typeof event.id !== "string" || !event.id ||
+        typeof saved.messageId !== "string" || !saved.messageId) {
+      return [];
+    }
+    const sameEvent = event.id === liveEvent.id;
+    const sameText = hasText && live.content === saved.content;
+    const sameOrigin =
+      saved.messageId === streamedMessageId ||
+      (typeof live.apiCallId === "string" && live.apiCallId.length > 0 && live.apiCallId === saved.apiCallId) ||
+      (sameText && (
+        (validTimestamp(liveEvent.timestamp) && liveEvent.timestamp === event.timestamp) ||
+        (typeof live.turnId === "string" && live.turnId.length > 0 && live.turnId === saved.turnId)
+      )) ||
+      replyToolCallIds(event).some((id) => liveTools.has(id));
+    return sameEvent || (sameOrigin && (!hasText || sameText))
+      ? [{ event, messageId: saved.messageId }]
+      : [];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function applyNativeMessageEvent(

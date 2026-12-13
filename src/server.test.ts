@@ -665,8 +665,36 @@ input.on("line", (line) => {
         }
         if (nativeEvents && request.params.prompt[0]?.text !== "acp-only-reply") {
           emitNativeEvent(request.params.sessionId, nativeEvents.delta);
-          // A repeated final event must stay idempotent.
-          emitNativeEvent(request.params.sessionId, nativeEvents.final, true, true);
+          if (request.params.prompt[0]?.text === "recover-missing-reply") {
+            const sessionId = request.params.sessionId;
+            const toolCallId = "recovered-tool";
+            const final = {
+              ...nativeEvents.final,
+              data: { ...nativeEvents.final.data, toolRequests: [{ toolCallId, name: "Run tests" }] }
+            };
+            emitNativeEvent(sessionId, { ...final, data: { ...final.data, messageId: undefined } }, false, true);
+            update(sessionId, { sessionUpdate: "tool_call", toolCallId, title: "Run tests", status: "in_progress" });
+            const saveReply = () => {
+              if (fs.existsSync(path.join(process.cwd(), "hold-tool-round"))) {
+                setTimeout(saveReply, 20);
+                return;
+              }
+              persistNativeEvent(sessionId, final);
+              const finishTool = () => {
+                if (fs.existsSync(path.join(process.cwd(), "hold-tool-completion"))) {
+                  setTimeout(finishTool, 20);
+                  return;
+                }
+                persistNativeEvent(sessionId, createNativeEvent("tool.execution_complete", undefined, { toolCallId }, 400));
+                update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+              };
+              finishTool();
+            };
+            saveReply();
+          } else {
+            // A repeated final event must stay idempotent.
+            emitNativeEvent(request.params.sessionId, nativeEvents.final, true, true);
+          }
         }
         for (const text of request.params.prompt[0]?.text === "acp-only-reply" ? ["OK", "OK"] : [reply]) {
           update(request.params.sessionId, {
@@ -910,6 +938,9 @@ export class CopilotClient {
               path.join(workingDirectory, "native-sdk-forks.jsonl"),
               JSON.stringify({ sessionId, toEventId, name }) + "\\n"
             );
+            if (process.env.TEST_HISTORY_FORK_DELAY_MS) {
+              await new Promise((resolve) => setTimeout(resolve, Number(process.env.TEST_HISTORY_FORK_DELAY_MS)));
+            }
             const historyPath = path.join(workingDirectory, "native-history.json");
             let history = {};
             try {
@@ -1053,6 +1084,7 @@ async function startTestServer(t: TestContext, options: {
     events?: JsonObject[];
     pageSize?: number;
     readDelayMs?: number;
+    forkDelayMs?: number;
     readError?: boolean;
     cursorExpired?: boolean;
     unsupported?: boolean;
@@ -1152,6 +1184,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_AIC_USAGE_EVENTS: String(options.aicUsageEvents ?? 0),
       TEST_AIC_NOOP_USAGE_EVENT: String(options.aicNoopUsageEvent ?? false),
       TEST_HISTORY_READ_DELAY_MS: String(options.nativeHistory?.readDelayMs ?? 0),
+      TEST_HISTORY_FORK_DELAY_MS: options.nativeHistory?.forkDelayMs?.toString(),
       TEST_HISTORY_READ_ERROR: String(options.nativeHistory?.readError ?? false),
       TEST_HISTORY_CURSOR_EXPIRED: String(options.nativeHistory?.cursorExpired ?? false),
       TEST_HISTORY_UNSUPPORTED: String(options.nativeHistory?.unsupported ?? !options.nativeHistory),
@@ -2211,39 +2244,159 @@ test("a branch of a conversation without recorded usage shows no credit figure",
   });
 });
 
-test("refuses to branch a reply that requested tools or whose turn has not ended", async (t) => {
+test("branches a reply that requested tools once its tool results are saved", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  const response = await server.post("branch", { messageId: "branch-tool-reply" });
+  assert.equal(response.status, 201);
+  const created = await response.json() as JsonObject;
+  assert.ok(isRecord(created.session));
+  const branchId = String(created.session.sessionId);
+  assert.deepEqual(
+    (await server.nativeHistory() as Record<string, JsonObject[]>)[branchId]?.map((event) => event.id),
+    [
+      "branch-question-event", "turn-1-start", "branch-tool-reply-event", "branch-tool-done",
+      "turn-1-end", `${branchId}-fork-info`
+    ]
+  );
+});
+
+test("refuses to branch a reply whose tool results are not saved yet", async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: branchingConversationEvents().filter((event) => event.id !== "branch-tool-done") }
+  });
+  const response = await server.post("branch", { messageId: "branch-tool-reply" });
+  assert.equal(response.status, 409);
+  assert.match(String((await response.json() as JsonObject).error), /still running a tool/);
+  assert.equal(await server.metadata("session-branches.json").catch(() => undefined), undefined);
+});
+
+test("refuses to branch a reply that is still streaming", async (t) => {
   const server = await startTestServer(t, {
     existingSession: true,
     nativeHistory: {
       events: [
         ...branchingConversationEvents().slice(0, 3),
-        nativeTranscriptEvent("assistant.message", "branch-open-reply", "Still working", 3)
+        {
+          id: "branch-open-reply-event", type: "assistant.message_delta", parentId: null,
+          data: { messageId: "branch-open-reply", deltaContent: "Still working" }
+        }
       ]
     }
   });
-  for (const [messageId, pattern] of [
-    ["branch-tool-reply", /Only a final Copilot reply/],
-    ["branch-open-reply", /finish/]
-  ] as const) {
-    const response = await server.post("branch", { messageId });
-    assert.equal(response.status, 409);
-    assert.match(String((await response.json() as JsonObject).error), pattern);
-  }
+  const response = await server.post("branch", { messageId: "branch-open-reply" });
+  assert.equal(response.status, 409);
+  assert.match(String((await response.json() as JsonObject).error), /finish/);
   assert.equal(await server.metadata("session-branches.json").catch(() => undefined), undefined);
 });
 
-test("refuses to branch a conversation while it processes a prompt", async (t) => {
+test("branches an earlier reply while a prompt runs, leaving that prompt out of the branch", async (t) => {
   const server = await startTestServer(t, {
-    profileSessions: true,
+    existingSession: true,
     promptDelayMs: 1_000,
-    nativeHistory: { events: branchingConversationEvents() }
+    nativeHistory: { events: branchingConversationEvents({ runningPrompt: true }) }
   });
   const working = server.post("messages", { text: "working" });
   await server.waitForPrompt("working");
   const response = await server.post("branch", { messageId: "branch-final-reply" });
-  assert.equal(response.status, 409);
-  assert.match(String((await response.json() as JsonObject).error), /Wait for Copilot to finish/);
+  assert.equal(response.status, 201);
+  const created = await response.json() as JsonObject;
+  assert.ok(isRecord(created.session));
+  const branchId = String(created.session.sessionId);
+  assert.deepEqual(
+    (await server.nativeHistory() as Record<string, JsonObject[]>)[branchId]?.map((event) => event.id),
+    [
+      "branch-question-event", "turn-1-start", "branch-tool-reply-event", "branch-tool-done",
+      "turn-1-end", "branch-limit", "branch-checkpoint", "branch-record", "turn-2-start",
+      "branch-final-reply-event", "turn-2-end", `${branchId}-fork-info`
+    ]
+  );
   assert.equal((await working).status, 200);
+});
+
+test("branches a verified journal tail while a later prompt is still running", async (t) => {
+  const initial = branchingConversationEvents().slice(0, -1);
+  const server = await startTestServer(t, {
+    existingSession: true,
+    promptDelayMs: 1_000,
+    nativeHistory: { events: initial }
+  });
+  const working = server.post("messages", { text: "working" });
+  await server.waitForPrompt("working");
+  const response = await server.post("branch", { messageId: "branch-final-reply" });
+  assert.equal(response.status, 201);
+  const created = await response.json() as { session: { sessionId: string } };
+  const branch = (await server.nativeHistory() as Record<string, JsonObject[]>)[created.session.sessionId];
+  assert.deepEqual(branch?.map((event) => event.id), [
+    ...initial.map((event) => event.id), `${created.session.sessionId}-fork-info`
+  ]);
+  assert.equal((await working).status, 200);
+});
+
+test("rechecks a branch cutoff when a later prompt finishes during the history read", async (t) => {
+  const initial = branchingConversationEvents().slice(0, -1);
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: initial, readDelayMs: 700 }
+  });
+  await server.pausePromptCompletion(true);
+  const working = server.post("messages", { text: "later prompt" });
+  await server.waitForPrompt("later prompt");
+  const reads = (await server.historyReads()).length;
+  const branching = server.post("branch", { messageId: "branch-final-reply" });
+  const deadline = Date.now() + 5_000;
+  while ((await server.historyReads()).length === reads) {
+    assert.ok(Date.now() < deadline, "Branch did not read the conversation history");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await writeFile(path.join(server.projectsDirectory, "native-history.json"), JSON.stringify({
+    [server.sessionId]: [
+      ...initial,
+      nativeTranscriptEvent("user.message", "later-question", "Later prompt", 3),
+      turnEvent("assistant.turn_start", "turn-later"),
+      nativeTranscriptEvent("assistant.message", "later-reply", "Later answer", 4),
+      turnEvent("assistant.turn_end", "turn-later")
+    ]
+  }));
+  await server.pausePromptCompletion(false);
+  assert.equal((await working).status, 200);
+  const response = await branching;
+  assert.equal(response.status, 201);
+  const created = await response.json() as { session: { sessionId: string } };
+  const branchId = created.session.sessionId;
+  assert.deepEqual(
+    (await server.nativeHistory() as Record<string, JsonObject[]>)[branchId]?.map((event) => event.id),
+    [...initial.map((event) => event.id), `${branchId}-fork-info`]
+  );
+});
+
+test("discards a tail fork if an external writer appends a later reply during the copy", async (t) => {
+  const initial = branchingConversationEvents().slice(0, -1);
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: initial, forkDelayMs: 700 }
+  });
+  const branching = server.post("branch", { messageId: "branch-final-reply" });
+  const forkLog = path.join(server.projectsDirectory, "native-sdk-forks.jsonl");
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(forkLog)) {
+    assert.ok(Date.now() < deadline, "SDK did not start copying the branch");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await writeFile(path.join(server.projectsDirectory, "native-history.json"), JSON.stringify({
+    [server.sessionId]: [...initial,
+      nativeTranscriptEvent("user.message", "external-question", "Later prompt", 3),
+      nativeTranscriptEvent("assistant.message", "external-reply", "Later answer", 4)
+    ]
+  }));
+  const response = await branching;
+  assert.equal(response.status, 409);
+  assert.match(String((await response.json() as JsonObject).error), /history changed/);
+  assert.deepEqual(await server.sdkDeletions(), [{ sessionId: "session-branch-2" }]);
+  assert.equal(await server.metadata("session-branches.json").catch(() => undefined), undefined);
 });
 
 test("hides conversation branching when the Copilot SDK cannot fork sessions", async (t) => {
@@ -4044,10 +4197,10 @@ test("branches a final Copilot reply into a nested conversation the user can ope
   await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
   await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
   await waitFor(`document.querySelector("#messages").textContent.includes("Final answer") && !document.querySelector("#send-prompt").disabled`);
-  assert.equal(await evaluate(`document.querySelectorAll("#messages .message-branch").length`), 1);
+  assert.equal(await evaluate(`document.querySelectorAll("#messages .message-branch").length`), 2);
   assert.equal(
     await evaluate(`Boolean(document.querySelector('[data-message-key="native:assistant:branch-tool-reply"] .message-branch'))`),
-    false
+    true
   );
 
   await evaluate(`document.querySelector('[data-message-key="native:assistant:branch-final-reply"] .message-branch').click()`);
@@ -4085,6 +4238,146 @@ test("branches a final Copilot reply into a nested conversation the user can ope
   await evaluate(`document.querySelector(".branch-origin-link").click()`);
   await waitFor(`document.querySelector("button.session-item.active")?.dataset.sessionId === ${JSON.stringify(server.sessionId)}`);
   assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
+});
+
+test("offers forks from completed replies without waiting for Copilot to go idle", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 40_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeMessages: true,
+    nativeHistory: { events: branchingConversationEvents() }
+  });
+  await server.pausePromptResponse(true);
+  await server.pausePromptCompletion(true);
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`document.querySelector("#messages").textContent.includes("Final answer") && !document.querySelector("#send-prompt").disabled`);
+  await evaluate(`
+    const input = document.querySelector("#prompt-input");
+    input.value = "keep working";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await server.waitForPrompt("keep working");
+  await waitFor(`document.querySelector("#messages").textContent.includes("keep working") && document.querySelector("#send-prompt").title === "Interrupt current prompt and send"`);
+  assert.equal(
+    await evaluate(`document.querySelector('[data-message-key="native:assistant:branch-final-reply"] .message-branch').disabled`),
+    false
+  );
+  await server.pausePromptCompletion(false);
+  await waitFor(`
+    [...document.querySelectorAll("#messages .message.assistant")].at(-1)?.textContent.includes("Done.") &&
+    Boolean([...document.querySelectorAll("#messages .message.assistant")].at(-1)?.querySelector(".message-branch"))
+  `);
+  assert.equal(
+    await evaluate(`document.querySelector('[data-message-key="native:assistant:branch-final-reply"] .message-branch').disabled`),
+    false
+  );
+  assert.equal(
+    await evaluate(`[...document.querySelectorAll("#messages .message.assistant")].at(-1).querySelector(".message-branch").disabled`),
+    false
+  );
+
+  await evaluate(`[...document.querySelectorAll("#messages .message.assistant")].at(-1).querySelector(".message-branch").click()`);
+  await waitFor(`Boolean(document.querySelector(".branch-origin")) && document.querySelector("#messages").textContent.includes("Done.")`);
+  assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
+
+  await server.pausePromptResponse(false);
+  await evaluate(`document.querySelector(".branch-origin-link").click()`);
+  await waitFor(`document.querySelector("button.session-item.active")?.dataset.sessionId === ${JSON.stringify(server.sessionId)}`);
+  await waitFor(`[...document.querySelectorAll("#messages .message.assistant")].at(-1)?.querySelector(".message-branch")?.disabled === false`);
+});
+
+test("recovers a missing fork icon from saved history while the prompt is still working", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 40_000
+}, async (t) => {
+  const server = await startTestServer(t, { existingSession: true, nativeMessages: true, nativeHistory: { events: [] } });
+  await Promise.all([server.pauseToolRound(true), server.pauseToolCompletion(true), server.pausePromptResponse(true)]);
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`!document.querySelector("#send-prompt").disabled`);
+  const priorReads = (await server.historyReads()).length;
+  await evaluate(`
+    const input = document.querySelector("#prompt-input");
+    input.value = "recover-missing-reply";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await waitFor(`document.querySelector("#messages .message.assistant")?.textContent.includes("Done.")`);
+  await evaluate(`window.recoveringReply = document.querySelector("#messages .message.assistant")`);
+  const deadline = Date.now() + 5_000;
+  while ((await server.historyReads()).length === priorReads && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const reads = (await server.historyReads()).slice(priorReads);
+  assert.ok(reads.length > 0, "starts checking before the prompt finishes");
+  assert.ok(reads.every((read) => isRecord(read) && read.direction === "backward" &&
+    typeof read.max === "number" && read.max <= 64 && read.cursor === undefined));
+  assert.equal(await evaluate(`Boolean(window.recoveringReply.querySelector(".message-branch"))`), false);
+  await server.pauseToolRound(false);
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.ok((await server.historyReads()).length - priorReads <= 3, "coalesces duplicate notifications and bounds retries");
+  assert.equal(await evaluate(`Boolean(window.recoveringReply.querySelector(".message-branch"))`), false,
+    "does not offer a fork until tool results are saved");
+
+  await server.pauseToolCompletion(false);
+  await waitFor(`Boolean(window.recoveringReply.querySelector(".message-branch"))`);
+  assert.equal(await evaluate(`document.querySelectorAll("#messages .message.assistant").length`), 1);
+  assert.equal(await evaluate(`document.querySelector("#send-prompt").title`), "Interrupt current prompt and send");
+  await evaluate(`window.recoveringReply.querySelector(".message-branch").click()`);
+  await waitFor(`Boolean(document.querySelector(".branch-origin")) && document.querySelector("#messages").textContent.includes("Done.")`);
+  assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
+  await server.pausePromptResponse(false);
+});
+
+test("branches selected text from its own reply and leaves newer answers out", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 40_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeMessages: true,
+    nativeHistory: { events: twoAnswerConversationEvents() }
+  });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`document.querySelector("#messages").textContent.includes("Latest answer") && !document.querySelector("#send-prompt").disabled`);
+  await selectMessageBody(evaluate, '[data-message-key="native:assistant:earlier-final"] .message-body');
+  await waitFor(`document.querySelector("#selection-actions")?.hidden === false && document.querySelector("#ask-branch-selection")?.hidden === false`);
+  await evaluate(`document.querySelector("#ask-branch-selection").click()`);
+  await waitFor(`Boolean(document.querySelector(".session-item-row.is-nested .session-item")) && Boolean(document.querySelector(".branch-origin"))`);
+  await waitFor(`document.querySelector("#selection-list")?.textContent.includes("Earlier answer about parsing")`);
+  const forks = (await readFile(path.join(server.projectsDirectory, "native-sdk-forks.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line) as JsonObject);
+  assert.deepEqual(forks.map((fork) => fork.toEventId), ["earlier-usage"]);
+  assert.equal(await evaluate(`document.querySelector("#messages").textContent.includes("Latest answer")`), false);
+  assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
+});
+
+test("branches selected user text even before there is a Copilot reply", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 30_000
+}, async (t) => {
+  const server = await startTestServer(t, {
+    existingSession: true,
+    nativeMessages: true,
+    nativeHistory: { events: [nativeTranscriptEvent("user.message", "question-only", "Question", 0)] }
+  });
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  await waitFor(`Boolean(document.querySelector('button.session-item[data-session-id="${server.sessionId}"]'))`);
+  await evaluate(`document.querySelector('button.session-item[data-session-id="${server.sessionId}"]').click()`);
+  await waitFor(`document.querySelector("#messages").textContent.includes("Question") && !document.querySelector("#send-prompt").disabled`);
+  await selectMessageBody(evaluate, ".message.user .message-body");
+  await waitFor(`document.querySelector("#selection-actions")?.hidden === false && document.querySelector("#ask-branch-selection")?.hidden === false`);
+  await evaluate(`document.querySelector("#ask-branch-selection").click()`);
+  await waitFor(`Boolean(document.querySelector(".branch-origin")) && document.querySelector("#selection-list")?.textContent.includes("Question")`);
+  assert.equal(await evaluate(`document.querySelectorAll("#messages .message.assistant").length`), 0);
 });
 
 // Browser tests in each block run concurrently; every test starts its own server, Chrome profile, and temp directories.
@@ -13148,15 +13441,18 @@ test("keeps the rich composer readable and bounded in light and dark themes", {
 });
 });
 
-// One prompt answered by two model turns: the first requests a tool, the second is the final reply.
-// The copied history carries 1.75 credits of usage and a 5-credit session limit.
-function branchingConversationEvents(): JsonObject[] {
-  const turnEvent = (type: "assistant.turn_start" | "assistant.turn_end", turnId: string): JsonObject => ({
+function turnEvent(type: "assistant.turn_start" | "assistant.turn_end", turnId: string): JsonObject {
+  return {
     id: `${turnId}-${type.slice("assistant.turn_".length)}`,
     type,
     parentId: null,
     data: { turnId }
-  });
+  };
+}
+
+// One prompt answered by two model turns: the first requests a tool, the second is the final reply.
+// The copied history carries 1.75 credits of usage and a 5-credit session limit.
+function branchingConversationEvents({ runningPrompt = false }: { runningPrompt?: boolean } = {}): JsonObject[] {
   return [
     nativeTranscriptEvent("user.message", "branch-question", "Question", 0),
     turnEvent("assistant.turn_start", "turn-1"),
@@ -13171,8 +13467,40 @@ function branchingConversationEvents(): JsonObject[] {
     turnEvent("assistant.turn_start", "turn-2"),
     nativeTranscriptEvent("assistant.message", "branch-final-reply", "Final answer", 2),
     turnEvent("assistant.turn_end", "turn-2"),
-    { id: "branch-usage", type: "session.usage_checkpoint", parentId: null, data: {} }
+    { id: "branch-usage", type: "session.usage_checkpoint", parentId: null, data: {} },
+    ...(runningPrompt ? [
+      nativeTranscriptEvent("user.message", "branch-running", "Keep going", 3),
+      turnEvent("assistant.turn_start", "turn-3")
+    ] : [])
   ];
+}
+
+function twoAnswerConversationEvents(): JsonObject[] {
+  return [
+    nativeTranscriptEvent("user.message", "earlier-question", "First question", 0),
+    turnEvent("assistant.turn_start", "turn-a"),
+    nativeTranscriptEvent("assistant.message", "earlier-final", "Earlier answer about parsing", 1),
+    turnEvent("assistant.turn_end", "turn-a"),
+    { id: "earlier-usage", type: "session.usage_checkpoint", parentId: null, data: {} },
+    nativeTranscriptEvent("user.message", "latest-question", "Second question", 2),
+    turnEvent("assistant.turn_start", "turn-b"),
+    nativeTranscriptEvent("assistant.message", "latest-final", "Latest answer", 3),
+    turnEvent("assistant.turn_end", "turn-b"),
+    { id: "latest-usage", type: "session.usage_checkpoint", parentId: null, data: {} }
+  ];
+}
+
+async function selectMessageBody(evaluate: (expression: string) => Promise<unknown>, bodySelector: string): Promise<void> {
+  await evaluate(`(() => {
+    const body = document.querySelector(${JSON.stringify(bodySelector)});
+    document.querySelector("#messages").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    const range = document.createRange();
+    range.selectNodeContents(body);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  })()`);
 }
 
 function longConversationEvents(count: number, content = "Stored message"): JsonObject[] {

@@ -819,6 +819,10 @@ button:disabled {
   display: none;
 }
 
+.selection-action[hidden] {
+  display: none;
+}
+
 .selection-action {
   display: flex;
   align-items: center;
@@ -844,6 +848,10 @@ button:disabled {
 .selection-action:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+.ask-branch-selection {
+  padding: 8px;
 }
 
 .speak-selection {

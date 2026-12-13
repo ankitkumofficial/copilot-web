@@ -848,6 +848,7 @@ const elements = {
   scrollToBottom: document.querySelector("#scroll-to-bottom"),
   selectionActions: document.querySelector("#selection-actions"),
   askSelection: document.querySelector("#ask-selection"),
+  askBranchSelection: document.querySelector("#ask-branch-selection"),
   speakSelectionButtons: Array.from(document.querySelectorAll("#selection-actions .speak-selection")),
   selectionList: document.querySelector("#selection-list"),
   selectionStatus: document.querySelector("#selection-status"),
@@ -3682,7 +3683,6 @@ function renderConversationControls() {
   renderConfigurationControls();
   syncChangesPanelSession();
   renderComposerStartingState();
-  syncMessageBranchButtons();
 }
 
 function syncChangesPanelSession() {
@@ -3723,7 +3723,6 @@ const branchIconMarkup = `
   </svg>
 `;
 const branchLabel = "Ask in a separate conversation";
-const branchWaitLabel = "Wait for Copilot to finish before starting a separate conversation";
 const branchCreatingLabel = "Creating a separate conversation";
 const codeCopyButtonMarkup =
   `<button type="button" class="block-copy code-copy" title="Copy code" aria-label="Copy code">${copyIconMarkup.trim()}</button>`;
@@ -3961,21 +3960,9 @@ async function copyTable(button) {
   await copyBlock(button, { text: tableMarkdown(table), html: table.outerHTML }, "Table");
 }
 
-function syncMessageBranchButtons(conversation = activeConversation()) {
-  const busy = promptIsActive(conversation);
-  for (const button of elements.messages.querySelectorAll(".message-branch")) {
-    if (button.classList.contains("is-busy")) {
-      continue;
-    }
-    button.disabled = busy;
-    button.title = busy ? branchWaitLabel : branchLabel;
-    button.setAttribute("aria-label", button.title);
-  }
-}
-
 async function branchConversationFromReply(message, button) {
   const conversation = activeConversation();
-  if (!conversation || promptIsActive(conversation) || button.classList.contains("is-busy")) {
+  if (!conversation || button.classList.contains("is-busy")) {
     return;
   }
   button.classList.add("is-busy");
@@ -3984,20 +3971,62 @@ async function branchConversationFromReply(message, button) {
   button.title = branchCreatingLabel;
   button.setAttribute("aria-label", branchCreatingLabel);
   try {
-    const result = await api(`/api/sessions/${encodeURIComponent(conversation.sessionId)}/branch`, {
-      method: "POST",
-      body: JSON.stringify({ messageId: message.nativeMessageId })
-    });
-    upsertSession(result.session);
-    await loadConversation(result.session.sessionId);
-    setStatus("Created a separate conversation");
-    elements.input.focus();
+    await openConversationBranch(conversation, { messageId: message.nativeMessageId });
   } catch (error) {
     showError(error, conversation);
   } finally {
     button.classList.remove("is-busy");
+    button.disabled = false;
+    button.title = branchLabel;
+    button.setAttribute("aria-label", branchLabel);
     button.removeAttribute("aria-busy");
-    syncMessageBranchButtons();
+  }
+}
+
+async function openConversationBranch(conversation, target, reference = undefined) {
+  const result = await api(`/api/sessions/${encodeURIComponent(conversation.sessionId)}/branch`, {
+    method: "POST",
+    body: JSON.stringify(target)
+  });
+  upsertSession(result.session);
+  const branch = conversationState(result.session.sessionId);
+  if (reference) {
+    addComposerSelection(reference, branch);
+  }
+  if (await loadConversation(branch.sessionId)) {
+    setStatus("Created a separate conversation", branch);
+    if (isActiveConversation(branch)) {
+      elements.input.focus();
+    }
+  }
+}
+
+function selectionBranchAnchor(conversation, reference) {
+  const index = conversation.messages.findIndex((message) => messageIdentity(message) === reference.sourceKey);
+  // An optimistic prompt or a streaming reply can provide a quotation, but only earlier saved messages supply history.
+  for (let candidate = index; candidate >= 0; candidate -= 1) {
+    const message = conversation.messages[candidate];
+    if (message.nativeMessageId && message.completed && (message.role === "user" || message.role === "assistant")) {
+      return { messageId: message.nativeMessageId, role: message.role };
+    }
+  }
+  return undefined;
+}
+
+async function askSelectionInSeparateConversation() {
+  const conversation = activeConversation();
+  const reference = pendingMessageSelection;
+  if (!conversation || reference?.sessionId !== conversation.sessionId || elements.askBranchSelection.disabled) {
+    return;
+  }
+  const anchor = selectionBranchAnchor(conversation, reference);
+  elements.askBranchSelection.disabled = true;
+  try {
+    await openConversationBranch(conversation, { selection: { anchor } }, reference);
+  } catch (error) {
+    showError(error, conversation);
+  } finally {
+    elements.askBranchSelection.disabled = false;
   }
 }
 
@@ -5584,6 +5613,7 @@ function updateAskSelection() {
   }
 
   pendingMessageSelection = selected.reference;
+  elements.askBranchSelection.hidden = !state.branchingAvailable || !selected.reference.sessionId;
   elements.selectionActions.hidden = false;
   elements.selectionActions.style.visibility = "hidden";
   const actionBounds = elements.selectionActions.getBoundingClientRect();
@@ -5605,8 +5635,7 @@ function updateAskSelection() {
   elements.selectionActions.style.visibility = "";
 }
 
-function addComposerSelection(reference) {
-  const conversation = currentComposerConversation();
+function addComposerSelection(reference, conversation = currentComposerConversation()) {
   const number = conversation.nextSelectionNumber;
   conversation.nextSelectionNumber += 1;
   conversation.selections.push({
@@ -5614,8 +5643,10 @@ function addComposerSelection(reference) {
     id: `selection-${number}`,
     number
   });
-  renderSelectionList();
-  elements.input.focus();
+  if (conversation === currentComposerConversation()) {
+    renderSelectionList();
+    elements.input.focus();
+  }
 }
 
 function attachSelectedText() {
@@ -6840,6 +6871,7 @@ function updateMessagesInPlace(conversation, messages) {
   for (const update of updates) {
     renderMessageBody(update.body, update.message);
     renderMessageTimestamp(update.article, update.message);
+    syncMessageBranchButton(update.article, update.message);
   }
   if (wasAtBottom) {
     elements.messages.scrollTop = elements.messages.scrollHeight;
@@ -6933,7 +6965,6 @@ function messageCanBranch(message) {
   return state.branchingAvailable &&
     message.role === "assistant" &&
     message.completed === true &&
-    message.nativeFinalReply === true &&
     typeof message.nativeMessageId === "string" &&
     message.nativeMessageId.length > 0;
 }
@@ -6945,11 +6976,21 @@ function createBranchButton(message) {
   button.innerHTML = branchIconMarkup;
   button.title = branchLabel;
   button.setAttribute("aria-label", branchLabel);
-  button.disabled = promptIsActive(activeConversation());
   button.addEventListener("click", () => {
     void branchConversationFromReply(message, button);
   });
   return button;
+}
+
+function syncMessageBranchButton(article, message) {
+  const button = article.querySelector(".message-branch");
+  if (messageCanBranch(message)) {
+    if (!button) {
+      article.querySelector(".message-header").append(createBranchButton(message));
+    }
+  } else {
+    button?.remove();
+  }
 }
 
 function createMessageArticle(message, index) {
@@ -7054,6 +7095,7 @@ function renderHistoryPageInPlace(
       if (body) {
         renderMessageBody(body, message);
         renderMessageTimestamp(article, message);
+        syncMessageBranchButton(article, message);
         restoreMessagePanelScroll(article, message, panelScrollPositions);
       }
     }
@@ -7597,12 +7639,6 @@ function upsertNativeReasoning(record, conversation, assistantMessage) {
   scheduleMessagesRender(conversation, inserted ? null : group);
 }
 
-// A reply that requested tools continues in later turns, so only a final reply can start a branch.
-function isFinalReplyRecord(record) {
-  return record.role === "assistant" &&
-    !(Array.isArray(record.toolCallIds) && record.toolCallIds.length > 0);
-}
-
 function ingestNativeMessage(record, conversation) {
   if (
     !record ||
@@ -7650,11 +7686,19 @@ function ingestNativeMessage(record, conversation) {
     hasNativeContent(record) &&
     typeof record.clientPromptId === "string"
   ) {
-    index = conversation.messages.findIndex((candidate) => (
+    const isFallback = (candidate) => (
       candidate.role === "assistant" &&
       candidate.clientPromptId === record.clientPromptId &&
       candidate.legacyFallback === true
-    ));
+    );
+    if (record.historyRecovered === true) {
+      const matches = conversation.messages.filter((candidate) => (
+        isFallback(candidate) && candidate.text === record.content
+      ));
+      index = matches.length === 1 ? conversation.messages.indexOf(matches[0]) : -1;
+    } else {
+      index = conversation.messages.findIndex(isFallback);
+    }
     message = index >= 0 ? conversation.messages[index] : null;
   }
   const attachments = Array.isArray(record.attachments)
@@ -7708,7 +7752,6 @@ function ingestNativeMessage(record, conversation) {
     }
     message.nativeMessageId = record.messageId;
     message.nativeEventId = record.eventId;
-    message.nativeFinalReply = isFinalReplyRecord(record);
     message.legacyFallback = false;
     if (typeof record.clientPromptId === "string") {
       message.clientPromptId = record.clientPromptId;
@@ -7722,7 +7765,10 @@ function ingestNativeMessage(record, conversation) {
     if (Number.isInteger(index) && index >= 0) {
       conversation.messageKeys.set(key, index);
     }
-    updateNativeMessageTurn(record, conversation);
+    // A recovered completion can arrive after the next reply or tool group has started.
+    if (record.historyRecovered !== true) {
+      updateNativeMessageTurn(record, conversation);
+    }
     if (record.role === "assistant") {
       upsertNativeReasoning(record, conversation, message);
     }
@@ -7742,7 +7788,6 @@ function ingestNativeMessage(record, conversation) {
     attachments,
     nativeMessageId: record.messageId,
     nativeEventId: record.eventId,
-    nativeFinalReply: isFinalReplyRecord(record),
     nativeRevision: Number(record.revision) || 0,
     completed: record.completion === "completed"
   };
@@ -10793,6 +10838,8 @@ elements.selectionActions.addEventListener("mousedown", (event) => {
   event.preventDefault();
 });
 elements.askSelection.addEventListener("click", attachSelectedText);
+elements.askBranchSelection.innerHTML = branchIconMarkup;
+elements.askBranchSelection.addEventListener("click", askSelectionInSeparateConversation);
 for (const button of elements.speakSelectionButtons) {
   button.addEventListener("click", () => speakSelectedText(button.dataset.speechLanguage));
 }

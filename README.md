@@ -28,22 +28,29 @@ remote service.
 - List all conversations exposed by Copilot ACP, including sessions from other
   workspaces.
 - Show each conversation's title, last activity, and working or queued status.
-- Rename conversations from the browser; custom titles are stored locally and
-  survive browser and server restarts.
+- Rename conversations from the browser with titles up to 100 characters;
+  custom titles are stored locally and survive browser and server restarts.
 - Archive conversations after confirmation. Archived conversations move to a
   collapsed **Archived** section at the bottom of the list, where they can be
   renamed, restored, or deleted. Archiving is local to Copilot Web and does not
   change the Copilot CLI session; it is refused while a conversation is working
   or has queued prompts.
-- Ask in a separate conversation: on a final Copilot reply, choose the branch
-  icon beside the copy icon to start a new conversation with the history up to
-  that reply. The branch opens right away, is nested under its source in the
+- Ask in a separate conversation: on a completed Copilot reply, choose the
+  branch icon beside the copy icon. The branch keeps history through that reply,
+  never later replies, even while Copilot works in the source conversation. A
+  reply that requested tools can be branched once its tool results are saved.
+  If a live reply arrives without a message ID, Copilot Web checks recent saved
+  history and shows the icon once it can verify the reply's branch point.
+  The branch opens right away, is nested under its source in the
   sidebar, and shows a banner with a link back to the source. A branch's
   AI-credit usage counts only credits spent since it was created; the banner
   notes the credits carried over from the source, and a session limit is shown
   against the whole session total. The branch icon is hidden when the installed
-  Copilot CLI does not provide `sessions.fork`, and it is disabled while the
-  source conversation is working.
+  Copilot CLI does not provide `sessions.fork`. Selecting text in a user message
+  or a Copilot reply shows a branch icon beside Ask Copilot. It attaches the
+  excerpt to the new composer and keeps history only through the message it came
+  from. If the selected message isn't saved or is still in progress, the branch
+  keeps only the earlier saved context.
 - Delete conversations in the background. Confirmation immediately opens a new
   conversation if you are viewing the one being deleted. Its sidebar row shows
   **Deleting** until deletion finishes, without blocking other conversations;
