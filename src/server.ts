@@ -212,6 +212,7 @@ interface BusyPrompt {
   acpAssistantUpdates?: JsonObject[];
   attachments?: Map<string, StoredAttachment>;
   cancelController: AbortController;
+  creditLimitCancellation?: Promise<string | undefined>;
   reloadingMcp: boolean;
 }
 
@@ -255,7 +256,13 @@ interface PagedHistoryReplayBuffer {
 interface SessionUsage {
   aicNano: number | null;
   aicLimit: number | null;
+  creditLimit?: number;
 }
+
+const nanoAiuPerCredit = 1_000_000_000;
+const creditLimitReached = "credit_limit_reached";
+const creditLimitReachedMessage =
+  "Session credit limit reached. Raise or remove the limit before sending another prompt.";
 
 interface GitHubQuota {
   used: number;
@@ -909,16 +916,18 @@ function parsePersistedUsage(value: unknown, filePath: string, sessionId: string
     throw new Error(`Session usage at ${filePath} contains an invalid entry for ${sessionId}`);
   }
   const aicNano = value.aicNano;
-  const aicLimit = value.aicLimit;
+  const { aicLimit, creditLimit } = value;
   if (
     (aicNano !== null && (typeof aicNano !== "number" || !Number.isFinite(aicNano))) ||
-    (aicLimit !== null && (typeof aicLimit !== "number" || !Number.isFinite(aicLimit)))
+    (aicLimit !== null && (typeof aicLimit !== "number" || !Number.isFinite(aicLimit))) ||
+    (creditLimit !== undefined && !validCreditLimit(creditLimit))
   ) {
     throw new Error(`Session usage at ${filePath} contains an invalid entry for ${sessionId}`);
   }
   return {
     aicNano,
-    aicLimit
+    aicLimit,
+    ...(creditLimit === undefined ? {} : { creditLimit })
   };
 }
 
@@ -1241,6 +1250,17 @@ function parseOptionalPromptId(value: unknown, fieldName: string): string | unde
   return value;
 }
 
+function validCreditLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 30;
+}
+
+function parseCreditLimit(value: unknown): number | null {
+  if (value === null || validCreditLimit(value)) {
+    return value;
+  }
+  throw new HttpError(400, "Session credit limit must be a whole number of at least 30, or null to remove it");
+}
+
 function updateSessionUsage(usage: SessionUsage, event: JsonObject): boolean {
   if (typeof event.type !== "string" || !isRecord(event.data)) {
     return false;
@@ -1273,7 +1293,7 @@ function updateSessionUsage(usage: SessionUsage, event: JsonObject): boolean {
       : undefined;
     const maxAiCredits = sessionLimits?.maxAiCredits;
     usage.aicLimit = typeof maxAiCredits === "number" && Number.isFinite(maxAiCredits)
-      ? maxAiCredits * 1_000_000_000
+      ? maxAiCredits * nanoAiuPerCredit
       : null;
     return true;
   }
@@ -1777,7 +1797,8 @@ async function main(): Promise<void> {
       ...capabilities,
       sessionCapabilities: {
         ...capabilities.sessionCapabilities,
-        delete: capabilities.sessionCapabilities.delete || nativeSessionDelete
+        delete: capabilities.sessionCapabilities.delete || nativeSessionDelete,
+        creditLimit: true
       },
       terminal: terminalCapability,
       speech: {
@@ -2744,20 +2765,55 @@ async function main(): Promise<void> {
   };
 
   // A branch's own spend is the CLI's running total minus the credits its copied history already carried.
+  const sessionSpend = (sessionId: string, usage: SessionUsage): number | null => {
+    const inherited = sessionBranches.get(sessionId)?.inheritedNanoAiu ?? 0;
+    return usage.aicNano === null ? null : Math.max(0, usage.aicNano - inherited);
+  };
+
   const sessionUsageView = (sessionId: string): JsonObject | null => {
     const usage = sessionUsageCache.get(sessionId);
     const branch = sessionBranches.get(sessionId);
     if (branch === undefined) {
-      return usage === undefined ? null : { aicNano: usage.aicNano, aicLimit: usage.aicLimit };
+      return usage === undefined ? null : { ...usage };
     }
     const inheritedNanoAiu = branch.inheritedNanoAiu ?? 0;
     const sessionNanoAiu = usage?.aicNano ?? null;
     return {
-      aicNano: sessionNanoAiu === null ? null : Math.max(0, sessionNanoAiu - inheritedNanoAiu),
+      aicNano: usage ? sessionSpend(sessionId, usage) : null,
       aicLimit: usage?.aicLimit ?? null,
+      ...(usage?.creditLimit === undefined ? {} : { creditLimit: usage.creditLimit }),
       sessionAicNano: sessionNanoAiu,
       inheritedAicNano: inheritedNanoAiu
     };
+  };
+
+  const hasReachedCreditLimit = (sessionId: string, usage = sessionUsageCache.get(sessionId)): boolean => {
+    if (usage?.creditLimit === undefined) {
+      return false;
+    }
+    const spent = sessionSpend(sessionId, usage);
+    return spent !== null && spent / nanoAiuPerCredit >= usage.creditLimit;
+  };
+
+  const persistCreditLimit = async (sessionId: string, creditLimit: number | null): Promise<void> => {
+    const usage = sessionUsageCache.get(sessionId) ?? { aicNano: null, aicLimit: null };
+    const previous = usage.creditLimit;
+    if (creditLimit === null) {
+      delete usage.creditLimit;
+    } else {
+      usage.creditLimit = creditLimit;
+    }
+    sessionUsageCache.set(sessionId, usage);
+    try {
+      await queueSessionUsageSave();
+    } catch (error) {
+      if (previous === undefined) {
+        delete usage.creditLimit;
+      } else {
+        usage.creditLimit = previous;
+      }
+      throw error;
+    }
   };
 
   const createSessionBranch = async (source: SessionInfo, target: BranchTarget) => {
@@ -2896,6 +2952,15 @@ async function main(): Promise<void> {
     nativePipelineModes.set(setup.sessionId, copilotHistory.available);
     completeLiveHistories.delete(previousSessionId);
     completeLiveHistories.add(setup.sessionId);
+    const creditLimit = sessionUsageCache.get(previousSessionId)?.creditLimit;
+    if (creditLimit !== undefined) {
+      sessionUsageCache.set(setup.sessionId, {
+        aicNano: null,
+        aicLimit: null,
+        ...sessionUsageCache.get(setup.sessionId),
+        creditLimit
+      });
+    }
     sessionUsageCache.delete(previousSessionId);
     const activity = sessionActivityCache.get(previousSessionId);
     sessionActivityCache.delete(previousSessionId);
@@ -3094,6 +3159,18 @@ async function main(): Promise<void> {
       if (updateSessionUsage(usage, event.params)) {
         sessionUsageCache.set(sessionId, usage);
         void queueSessionUsageSave().catch(() => {});
+        const prompt = busySessions.get(sessionId);
+        if (prompt && !prompt.cancelController.signal.aborted && hasReachedCreditLimit(sessionId, usage)) {
+          prompt.cancelController.abort();
+          prompt.creditLimitCancellation = acp.cancel(sessionId).then(
+            () => undefined,
+            (error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error);
+              console.error(`[server] Unable to stop conversation ${sessionId} at its credit limit: ${message}`);
+              return message;
+            }
+          );
+        }
         if (sessionBranches.has(sessionId)) {
           publish("session-usage", { sessionId, usage: sessionUsageView(sessionId) }, sessionId);
         }
@@ -3478,6 +3555,7 @@ async function main(): Promise<void> {
       const result = await runRequestOnce(request, body, async () => {
         const newSessionDefaults = await readCopilotDefaults();
         const context = parseContext(body.context ?? newSessionDefaults.context);
+        const creditLimit = parseCreditLimit(body.creditLimit ?? null);
         const configOverrides: Record<string, string | boolean> = {};
         const fallbackConfigIds = new Set<string>();
         if (newSessionDefaults.model) {
@@ -3513,6 +3591,20 @@ async function main(): Promise<void> {
           Object.keys(configOverrides).length > 0 ? configOverrides : undefined,
           fallbackConfigIds
         );
+        if (creditLimit !== null) {
+          try {
+            await persistCreditLimit(setup.sessionId, creditLimit);
+          } catch (error) {
+            try {
+              await acp.closeSession(setup.sessionId);
+            } catch (closeError) {
+              console.error("[server] Unable to close conversation after failing to save its credit limit:", closeError);
+            }
+            acp.forgetSession(setup.sessionId);
+            sessionUsageCache.delete(setup.sessionId);
+            throw error;
+          }
+        }
         const agentMetadata = await readRepositoryAgentMetadata(directory, setup.configOptions);
         const session: SessionInfo = {
           sessionId: setup.sessionId,
@@ -3538,6 +3630,7 @@ async function main(): Promise<void> {
         return {
           session: sessionView,
           context,
+          ...(creditLimit === null ? {} : { usage: sessionUsageView(setup.sessionId) }),
           configOptions: setup.configOptions,
           ...agentMetadata,
           models: setup.models,
@@ -3660,7 +3753,7 @@ async function main(): Promise<void> {
 
     let session: SessionInfo;
     try {
-      session = await findSession(sessionId, subroute === "config");
+      session = await findSession(sessionId, subroute === "config" || subroute === "credit-limit");
     } catch (error) {
       if (deleteRequest) {
         deletingSessions.delete(sessionId);
@@ -4160,6 +4253,9 @@ async function main(): Promise<void> {
         if (busySessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is already processing a prompt");
         }
+        if (hasReachedCreditLimit(sessionId)) {
+          throw new HttpError(409, creditLimitReachedMessage, creditLimitReached);
+        }
         ensureSessionAvailable(sessionId);
         if (configuringSessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is currently updating its settings");
@@ -4257,6 +4353,14 @@ async function main(): Promise<void> {
           } else if (body.reconnect !== true) {
             stopReason = await acp.prompt(session, prompt, busyPrompt.cancelController.signal);
           }
+          if (busyPrompt.creditLimitCancellation) {
+            const cancelError = await busyPrompt.creditLimitCancellation;
+            if (cancelError !== undefined) {
+              throw new HttpError(502, `Unable to stop Copilot at the session credit limit: ${cancelError}`);
+            }
+            stopReason = creditLimitReached;
+            await queueSessionUsageSave();
+          }
           return stopReason === undefined ? {} : { stopReason };
         } catch (error) {
           errorMessage = error instanceof Error ? error.message : String(error);
@@ -4349,6 +4453,39 @@ async function main(): Promise<void> {
         cancelled: true,
         promptId: busyPrompt.promptId
       });
+      return true;
+    }
+
+    if (request.method === "POST" && subroute === "credit-limit") {
+      const body = await readJsonBody(request);
+      const creditLimit = parseCreditLimit(body.creditLimit);
+      if (busySessions.has(sessionId) || configuringSessions.has(sessionId)) {
+        throw new HttpError(409, "Wait for Copilot to finish before changing the session credit limit");
+      }
+      const usage = await withSessionOperation(sessionId, async () => {
+        if (
+          creditLimit !== null &&
+          sessionUsageCache.get(sessionId)?.aicNano == null &&
+          !acp.isSessionUnprompted(sessionId) &&
+          copilotHistory.available
+        ) {
+          const events = await copilotHistory.readEvents(sessionId, (event) => (
+            event.type === "session.usage_checkpoint" || event.type === "session.usage_record"
+          ));
+          const { totalNanoAiu } = sessionUsageTotals(events);
+          if (totalNanoAiu !== null) {
+            sessionUsageCache.set(sessionId, {
+              aicLimit: null,
+              ...sessionUsageCache.get(sessionId),
+              aicNano: totalNanoAiu
+            });
+          }
+        }
+        await persistCreditLimit(sessionId, creditLimit);
+        return sessionUsageView(sessionId);
+      }, true);
+      publish("session-usage", { sessionId, usage }, sessionId);
+      jsonResponse(response, 200, { usage });
       return true;
     }
 
@@ -4573,7 +4710,11 @@ async function main(): Promise<void> {
         const inheritedNanoAiu = sessionUsageTotals(marker < 0 ? events : events.slice(0, marker)).totalNanoAiu ?? 0;
         const whole = sessionUsageTotals(events);
         await persistSessionBranch(branchId, { ...branch, inheritedNanoAiu });
-        sessionUsageCache.set(branchId, { aicNano: whole.totalNanoAiu, aicLimit: whole.limitNano });
+        sessionUsageCache.set(branchId, {
+          ...sessionUsageCache.get(branchId),
+          aicNano: whole.totalNanoAiu,
+          aicLimit: whole.limitNano
+        });
         backfilled = true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

@@ -456,7 +456,8 @@ export class AcpConnection {
 
   public async prompt(
     session: SessionInfo,
-    prompt: PromptContentBlock[]
+    prompt: PromptContentBlock[],
+    signal?: AbortSignal
   ): Promise<string | undefined> {
     await this.start();
     if (this.busySessions.has(session.sessionId)) {
@@ -467,6 +468,9 @@ export class AcpConnection {
     try {
       if (!this.activeSessions.has(session.sessionId)) {
         await this.loadSession(session);
+      }
+      if (signal?.aborted) {
+        return "cancelled";
       }
 
       const watch = this.watchPrompt(session.sessionId);
@@ -1380,7 +1384,7 @@ export class AcpConnectionManager {
         throw new AcpError("This Copilot CLI does not advertise the native /mcp command through ACP");
       }
       // /mcp reload leaves no persisted history, so the session stays unprompted.
-      return connection.prompt(session, [{ type: "text", text: "/mcp reload" }]);
+      return connection.prompt(session, [{ type: "text", text: "/mcp reload" }], signal);
     });
   }
 
@@ -1435,7 +1439,7 @@ export class AcpConnectionManager {
       if (this.unpromptedSessions.delete(session.sessionId)) {
         this.schedulePreferencesSave();
       }
-      const result = await connection.prompt(session, prompt);
+      const result = await connection.prompt(session, prompt, signal);
       this.rememberSessionConfig(
         session.sessionId,
         connection.getConfigOptions(session.sessionId),

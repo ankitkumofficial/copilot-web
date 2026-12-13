@@ -168,28 +168,48 @@
           <div class="composer-footer">
             <span id="composer-hint" class="visually-hidden" aria-live="polite"></span>
             <div class="composer-settings" aria-label="Model settings">
-              <label class="setting-control composer-setting" title="Model">
-                <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4"></path></svg>
-                <span class="visually-hidden">Model</span>
-                <select id="model-select" disabled>
-                  <option value="">Start a conversation</option>
-                </select>
-              </label>
-              <label class="setting-control composer-setting" title="Context window">
-                <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"></path><path d="m3 13 9 5 9-5"></path></svg>
-                <span class="visually-hidden">Context</span>
-                <select id="context-select">
-                  <option value="default">Default</option>
-                  <option value="long_context">Long</option>
-                </select>
-              </label>
-              <label class="setting-control composer-setting" title="Reasoning effort">
-                <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6m-5 3h4"></path><path d="M12 3a6 6 0 0 0-3.5 10.9c.6.4 1 1.1 1 1.8v.3h5v-.3c0-.7.4-1.4 1-1.8A6 6 0 0 0 12 3Z"></path></svg>
-                <span class="visually-hidden">Reasoning</span>
-                <select id="reasoning-select" disabled>
-                  <option value="">Start a conversation</option>
-                </select>
-              </label>
+              <div class="composer-model-controls" role="group" aria-label="Model and session settings">
+                <label class="setting-control composer-setting composer-setting-dropdown" title="Model">
+                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4"></path></svg>
+                  <span class="visually-hidden">Model</span>
+                  <select id="model-select" disabled>
+                    <option value="">Start a conversation</option>
+                  </select>
+                </label>
+                <button id="model-options-button" class="composer-setting composer-setting-button composer-setting-dropdown" type="button" popovertarget="model-options" title="Model options">
+                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10M9 4v4m5 2v4m-8 2v4"></path></svg>
+                  <span class="visually-hidden">Model options:</span>
+                  <span id="model-options-summary">Options</span>
+                </button>
+                <div id="model-options" class="model-options-popover" popover role="group" aria-label="Model options">
+                  <label class="model-options-field">
+                    <span>Context window</span>
+                    <span class="composer-setting composer-setting-dropdown">
+                      <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"></path><path d="m3 13 9 5 9-5"></path></svg>
+                      <select id="context-select" autofocus>
+                        <option value="default">Default</option>
+                        <option value="long_context">Long</option>
+                      </select>
+                    </span>
+                  </label>
+                  <label class="model-options-field">
+                    <span>Reasoning effort</span>
+                    <span class="composer-setting composer-setting-dropdown">
+                      <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6m-5 3h4"></path><path d="M12 3a6 6 0 0 0-3.5 10.9c.6.4 1 1.1 1 1.8v.3h5v-.3c0-.7.4-1.4 1-1.8A6 6 0 0 0 12 3Z"></path></svg>
+                      <select id="reasoning-select" disabled>
+                        <option value="">Start a conversation</option>
+                      </select>
+                    </span>
+                  </label>
+                </div>
+                <button id="session-limit-button" class="composer-setting composer-setting-button" type="button" aria-haspopup="dialog" aria-controls="session-limit-dialog" title="Set the session credit limit" disabled>
+                  <svg class="composer-setting-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path class="session-limit-gauge" d="M4 17a8 8 0 1 1 16 0H4Zm8-2 3-4"></path>
+                    <path class="session-limit-warning" d="M12 3 2 21h20L12 3ZM12 9v5m0 3h.01"></path>
+                  </svg>
+                  <span id="session-limit-summary">Limit</span>
+                </button>
+              </div>
               <div id="usage-summary" class="usage-summary" hidden aria-live="polite">
                 <div id="usage-aic-metric" class="usage-metric" hidden>
                   <span class="usage-label">SESSION</span>
@@ -644,6 +664,22 @@
         <div class="delete-dialog-actions quota-config-actions">
           <button id="quota-config-cancel" class="secondary-button" type="button">Cancel</button>
           <button id="quota-config-save" class="send-button" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="session-limit-dialog" class="delete-dialog" aria-labelledby="session-limit-title" aria-describedby="session-limit-description">
+      <form id="session-limit-form" method="dialog">
+        <h2 id="session-limit-title">Session credit limit</h2>
+        <p id="session-limit-description">Copilot Web requests a stop when reported usage reaches this soft limit. Work already in flight can go over.</p>
+        <label class="session-limit-field">
+          <span>AI credits (minimum 30)</span>
+          <input id="session-limit-input" type="number" min="30" required placeholder="100" autofocus>
+        </label>
+        <p id="session-limit-error" class="quota-config-error" role="alert" hidden></p>
+        <div class="delete-dialog-actions session-limit-actions">
+          <button id="session-limit-remove" class="secondary-button" type="button" hidden>Remove</button>
+          <button id="session-limit-cancel" class="secondary-button" type="button">Cancel</button>
+          <button id="session-limit-save" class="send-button" type="submit">Set limit</button>
         </div>
       </form>
     </dialog>

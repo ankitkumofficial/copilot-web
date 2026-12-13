@@ -719,6 +719,12 @@ input.on("line", (line) => {
           assistantMessageId: nativeEvents.assistantMessageId
         });
       }
+      if (process.env.TEST_EARLY_USAGE_CHECKPOINT_NANO !== undefined) {
+        emitNativeEvent(request.params.sessionId, {
+          type: "session.usage_checkpoint",
+          data: { totalNanoAiu: Number(process.env.TEST_EARLY_USAGE_CHECKPOINT_NANO) }
+        });
+      }
       if (profiles) {
         const session = sessions.get(request.params.sessionId);
         session.messages.push(request.params.prompt[0].text);
@@ -1077,6 +1083,7 @@ async function startTestServer(t: TestContext, options: {
   cpwCommand?: "running" | "not-running" | "missing" | "restarts";
   aicUsageEvents?: number;
   aicNoopUsageEvent?: boolean;
+  earlyUsageCheckpointNano?: number;
   sessionActivity?: Record<string, string>;
   nativeMessages?: boolean;
   nativeReplay?: boolean;
@@ -1183,6 +1190,7 @@ async function startTestServer(t: TestContext, options: {
       TEST_GH_MODE: options.quotaCommand === "success" ? "success" : "failure",
       TEST_AIC_USAGE_EVENTS: String(options.aicUsageEvents ?? 0),
       TEST_AIC_NOOP_USAGE_EVENT: String(options.aicNoopUsageEvent ?? false),
+      TEST_EARLY_USAGE_CHECKPOINT_NANO: options.earlyUsageCheckpointNano?.toString(),
       TEST_HISTORY_READ_DELAY_MS: String(options.nativeHistory?.readDelayMs ?? 0),
       TEST_HISTORY_FORK_DELAY_MS: options.nativeHistory?.forkDelayMs?.toString(),
       TEST_HISTORY_READ_ERROR: String(options.nativeHistory?.readError ?? false),
@@ -2165,6 +2173,42 @@ test("refuses to archive a conversation while it processes a prompt", async (t) 
   assert.equal(response.status, 409);
   assert.equal(await server.metadata("session-archive.json").catch(() => undefined), undefined);
   assert.equal((await working).status, 200);
+});
+
+test("cancels a capped prompt at its reported credit limit and blocks further prompts after restart", async (t) => {
+  const server = await startTestServer(t, {
+    profileSessions: true,
+    nativeMessages: true,
+    earlyUsageCheckpointNano: 30_000_000_000,
+    promptDelayMs: 1_000
+  });
+  assert.equal((await server.post("credit-limit", { creditLimit: 29 })).status, 400);
+  assert.equal((await server.post("credit-limit", { creditLimit: 30 })).status, 200);
+
+  const capped = await server.post("messages", { text: "Reach the credit cap" });
+  assert.equal(capped.status, 200);
+  assert.deepEqual(await capped.json(), { stopReason: "credit_limit_reached" });
+  assert.equal((await server.requests()).filter((request) => (
+    request.method === "session/cancel" && request.sessionId === server.sessionId
+  )).length, 1);
+  assert.deepEqual(await server.metadata("session-usage.json"), {
+    [server.sessionId]: { aicNano: 30_000_000_000, aicLimit: null, creditLimit: 30 }
+  });
+
+  const restarted = await startTestServer(t, {
+    profileSessions: true,
+    existingSession: true,
+    reuseDirectory: server.directory
+  });
+  const blocked = await restarted.post("messages", { text: "Do not send this" }, server.sessionId);
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json() as JsonObject).code, "credit_limit_reached");
+  assert.equal((await restarted.requests()).some((request) => request.text === "Do not send this"), false);
+
+  assert.equal((await restarted.post("credit-limit", { creditLimit: 31 }, server.sessionId)).status, 200);
+  const continued = await restarted.post("messages", { text: "Continue under the raised limit" }, server.sessionId);
+  assert.equal(continued.status, 200);
+  assert.deepEqual(await continued.json(), { stopReason: "end_turn" });
 });
 
 test("branches a final Copilot reply into a nested conversation that keeps the history up to that reply", async (t) => {
@@ -8973,7 +9017,7 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
     document.querySelector('#usage-aic-metric').hidden = false;
     document.querySelector('#usage-context-metric').hidden = false;
   `);
-  const labelsFit = `[...document.querySelectorAll('.composer-settings .composer-setting select')].every((select) => {
+  const labelsFit = `[...document.querySelectorAll('.composer-model-controls > .composer-setting select')].every((select) => {
     const width = select.getBoundingClientRect().width;
     return [...select.options].every((option) => {
       const probe = select.cloneNode(false);
@@ -8989,7 +9033,7 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
   const noOverlap = `(() => {
     const footer = document.querySelector('.composer-footer').getBoundingClientRect();
     const boxes = [
-      ...document.querySelectorAll('.composer-settings .composer-setting'),
+      ...document.querySelectorAll('.composer-model-controls > .composer-setting'),
       document.querySelector('#usage-summary'),
       document.querySelector('.composer-actions')
     ].map((element) => element.getBoundingClientRect());
@@ -9014,7 +9058,7 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
     `);
     assert.equal(await evaluate(`(() => {
       const usage = document.querySelector('#usage-summary').getBoundingClientRect();
-      const settings = [...document.querySelectorAll('.composer-settings .composer-setting')]
+      const settings = [...document.querySelectorAll('.composer-model-controls > .composer-setting')]
         .map((element) => element.getBoundingClientRect());
       const settingsBottom = Math.max(...settings.map((box) => box.bottom));
       const staysInline = settings.every((box) => Math.abs(box.bottom - usage.bottom) < 1) &&
@@ -9047,6 +9091,90 @@ test("sizes composer selectors to their labels and wraps usage without overlap",
     assert.equal(await evaluate(labelsFit), true, `Selector labels should fit at ${width}px`);
     assert.equal(await evaluate(noOverlap), true, `Composer should not overflow or overlap at ${width}px`);
   }
+  for (const width of [320, 1360]) {
+    await command("Emulation.setDeviceMetricsOverride", {
+      width, height: 900, deviceScaleFactor: 1, mobile: false
+    }, sessionId);
+    await evaluate(`document.querySelector('#model-options-button').click()`);
+    await waitFor(`(() => {
+      const options = document.querySelector('#model-options');
+      const bounds = options.getBoundingClientRect();
+      const trigger = document.querySelector('#model-options-button').getBoundingClientRect();
+      const expectedLeft = Math.min(trigger.left, innerWidth - bounds.width - 8);
+      return options.matches(':popover-open') && document.activeElement.id === 'context-select' &&
+        Math.abs(bounds.bottom - (trigger.top - 6)) < 1 &&
+        Math.abs(bounds.left - expectedLeft) < 1 && bounds.top >= 0;
+    })()`, 3_000);
+    assert.equal(await evaluate(`(() => {
+      const model = document.querySelector('#model-select');
+      const modelStyle = getComputedStyle(model);
+      return [...document.querySelectorAll('#model-options select')].every((select) => {
+        const style = getComputedStyle(select);
+        return select.offsetHeight === model.offsetHeight &&
+          style.appearance === modelStyle.appearance && style.fontSize === modelStyle.fontSize;
+      });
+    })()`), true, "Model options should use the same compact dropdown styling as the model picker");
+    await evaluate(`document.querySelector('#model-options').hidePopover()`);
+  }
+});
+
+test("sets a session credit limit before the first prompt and edits it after reloading", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true, earlyUsageCheckpointNano: 30_000_000_000 });
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const trigger = `document.querySelector("#session-limit-button")`;
+  const summary = `document.querySelector("#session-limit-summary")?.textContent`;
+  const buttonWidth = `${trigger}.getBoundingClientRect().width`;
+  const warningDisplay = `getComputedStyle(${trigger}.querySelector(".session-limit-warning")).display`;
+  const dialog = `document.querySelector("#session-limit-dialog")`;
+  const input = `document.querySelector("#session-limit-input")`;
+  const submit = (value: number) => evaluate(`
+    ${input}.value = "${value}";
+    document.querySelector("#session-limit-form").requestSubmit();
+  `);
+
+  await waitFor(`document.querySelector("#model-select")?.disabled === false &&
+    ${trigger}?.disabled === false && ${summary} === "Limit"`);
+  await evaluate(`${trigger}.click()`);
+  await submit(29);
+  assert.equal(await evaluate(`${dialog}.open && ${input}.validity.rangeUnderflow`), true);
+  await submit(30);
+  assert.equal(await evaluate(`${dialog}.open`), false);
+  assert.equal(await evaluate(summary), "30 cr");
+  await evaluate(`${trigger}.click()`);
+  assert.equal(await evaluate(`${input}.value`), "30");
+  await evaluate(`${input}.value = "100"; document.querySelector("#session-limit-cancel").click()`);
+  assert.equal(await evaluate(summary), "30 cr");
+  assert.equal(await evaluate(warningDisplay), "none");
+  const widthBeforeLimit = await evaluate(buttonWidth);
+  await evaluate(`
+    document.querySelector("#prompt-input").value = "Start with a credit cap";
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await waitFor(`${trigger}.dataset.reached === "true" && !${trigger}.disabled`);
+  assert.equal(await evaluate(summary), "30 cr");
+  assert.equal(await evaluate(buttonWidth), widthBeforeLimit);
+  assert.notEqual(await evaluate(warningDisplay), "none");
+  assert.match(String(await evaluate(`${trigger}.getAttribute("aria-label")`)), /limit reached/i);
+  const sessionId = await evaluate(`document.querySelector(".session-item.active").dataset.sessionId`);
+  assert.equal(typeof sessionId, "string");
+  assert.notEqual(sessionId, server.sessionId);
+  const usage = await server.metadata("session-usage.json");
+  assert.ok(isRecord(usage) && typeof sessionId === "string" && isRecord(usage[sessionId]));
+  assert.equal(usage[sessionId].creditLimit, 30);
+  await reload();
+  await waitFor(`${summary} === "30 cr" && ${trigger}.dataset.reached === "true" && !${trigger}.disabled`);
+  await evaluate(`${trigger}.click()`);
+  await submit(100);
+  await waitFor(`${summary} === "100 cr" && !${dialog}.open`);
+  assert.equal(await evaluate(warningDisplay), "none");
+  await evaluate(`${trigger}.click(); document.querySelector("#session-limit-remove").click()`);
+  await waitFor(`${summary} === "Limit" && !${dialog}.open`);
+  const latest = await server.metadata("session-usage.json");
+  assert.ok(isRecord(latest) && isRecord(latest[sessionId]));
+  assert.equal(latest[sessionId].creditLimit, undefined);
 });
 
 test("saves days off picked on the Days off calendar and applies them to the quota budget", {
@@ -10640,6 +10768,7 @@ test("selects Gemini Neon and applies its reasoning options despite a Max defaul
     assert.equal(await evaluate(`${reasoning}.value`), "medium");
     await choose(reasoning, "high");
     await waitFor(`${ready} && ${reasoning}.value === "high"`);
+    assert.match(String(await evaluate(`document.querySelector("#model-options-summary").textContent`)), / · high$/i);
   };
   const send = async (text: string) => {
     await evaluate(`

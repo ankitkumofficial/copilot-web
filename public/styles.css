@@ -2501,6 +2501,13 @@ button:disabled {
   gap: 5px;
 }
 
+.composer-model-controls {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
 .composer-setting {
   position: relative;
   display: inline-flex;
@@ -2516,7 +2523,7 @@ button:disabled {
   transition: background 120ms ease, border-color 120ms ease;
 }
 
-.composer-setting::after {
+.composer-setting-dropdown::after {
   position: absolute;
   top: 50%;
   right: 10px;
@@ -2555,6 +2562,7 @@ button:disabled {
 }
 
 .composer-setting select {
+  min-width: 0;
   height: 100%;
   padding: 0 22px 0 4px;
   border: 0;
@@ -2568,11 +2576,83 @@ button:disabled {
 }
 
 .composer-setting select:focus {
+  outline: 0;
   box-shadow: none;
 }
 
 .composer-setting select:disabled {
   opacity: 1;
+}
+
+.composer-setting-button {
+  gap: 4px;
+  padding-right: 9px;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.composer-setting-button.composer-setting-dropdown {
+  padding-right: 22px;
+}
+
+.composer-setting-button[data-reached="true"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.session-limit-warning,
+.composer-setting-button[data-reached="true"] .session-limit-gauge {
+  display: none;
+}
+
+.composer-setting-button[data-reached="true"] .session-limit-warning {
+  display: inline;
+  stroke: currentColor;
+}
+
+.model-options-popover {
+  --options-width: min(230px, calc(100vw - 16px));
+  position: fixed;
+  inset: auto auto var(--options-bottom) clamp(8px, var(--options-left), calc(100vw - 8px - var(--options-width)));
+  width: var(--options-width);
+  max-height: calc(100dvh - var(--options-bottom) - 8px);
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.model-options-popover:popover-open {
+  display: grid;
+  gap: 10px;
+}
+
+.model-options-field,
+.session-limit-field {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.model-options-field select {
+  flex: 1;
+}
+
+.session-limit-field input {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
 }
 
 .composer-setting option {
@@ -3277,6 +3357,11 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.session-limit-actions {
+  flex-wrap: wrap;
+  margin-top: 16px;
 }
 
 .danger-button {

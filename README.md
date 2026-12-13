@@ -142,10 +142,21 @@ remote service.
   sequentially.
 - Show cumulative conversation AI-credit usage when the Copilot CLI exposes it
   through ACP.
-- Size the Model, Context, and Reasoning selectors to fit their longest option,
-  so selected names are never truncated. Usage metrics stay beside them when
-  space permits and wrap below them otherwise, without overlapping action
-  buttons.
+- Keep the model selector visible. **Model options** groups Context window and
+  Reasoning effort and shows the current values in the composer. **Limit**
+  sets an optional per-conversation limit of at least 30 AI credits. Set it
+  before the first prompt or change it when the conversation is idle. After the
+  conversation starts, the limit survives page reloads and server restarts.
+  Copilot Web requests cancellation when reported usage reaches the limit and
+  rejects new prompts until the limit is raised or removed. The button keeps
+  showing the configured amount and adds a red warning when reached. Enforcement
+  depends on ACP usage reporting and does not constrain other clients or work
+  already in flight. Usage metrics wrap below the model settings when space is
+  tight.
+
+  **TODO:** When Copilot CLI exposes native session credit limits over ACP,
+  delegate enforcement to the CLI instead of having Copilot Web monitor usage
+  and cancel prompts.
 - Show Copilot reasoning text when the ACP stream or persisted history exposes it.
 - Display tool activity while Copilot works, summarized by the latest tool
   call (for example, "Run tests and 2 other tool calls").

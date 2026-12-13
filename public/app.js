@@ -22,6 +22,8 @@ const messageSelectionHighlightName = "copilot-web-source-selection";
 const maximumSelectionMessageMetadataEntries = 500;
 const selectionNoticeDurationMs = 4000;
 const contextPreferences = ["default", "long_context"];
+const creditLimitStopReason = "credit_limit_reached";
+const creditLimitStatus = "Session credit limit reached";
 const maximumAttachmentCount = 10;
 const maximumAttachmentBytes = 8 * 1024 * 1024;
 const maximumAttachmentTotalBytes = 16 * 1024 * 1024;
@@ -266,6 +268,7 @@ function createConversationState(sessionId = null) {
     agentFileErrors: [],
     configOverrides: {},
     sessionContext: null,
+    creditLimit: null,
     activeSessionIsNew: false,
     activeSessionTitleOverride: null,
     usage: {
@@ -830,6 +833,18 @@ const elements = {
   agentOptionTemplate: document.querySelector("#agent-option-template"),
   contextSelect: document.querySelector("#context-select"),
   reasoningSelect: document.querySelector("#reasoning-select"),
+  modelOptionsButton: document.querySelector("#model-options-button"),
+  modelOptions: document.querySelector("#model-options"),
+  modelOptionsSummary: document.querySelector("#model-options-summary"),
+  sessionLimitButton: document.querySelector("#session-limit-button"),
+  sessionLimitSummary: document.querySelector("#session-limit-summary"),
+  sessionLimitDialog: document.querySelector("#session-limit-dialog"),
+  sessionLimitForm: document.querySelector("#session-limit-form"),
+  sessionLimitInput: document.querySelector("#session-limit-input"),
+  sessionLimitRemove: document.querySelector("#session-limit-remove"),
+  sessionLimitCancel: document.querySelector("#session-limit-cancel"),
+  sessionLimitSave: document.querySelector("#session-limit-save"),
+  sessionLimitError: document.querySelector("#session-limit-error"),
   usageSummary: document.querySelector("#usage-summary"),
   usageAicMetric: document.querySelector("#usage-aic-metric"),
   usageAic: document.querySelector("#usage-aic"),
@@ -1634,8 +1649,94 @@ function renderConfigurationControls() {
     conversation &&
     (conversation.busy || conversation.loading || conversation.configurationBusy)
   );
+  const contextLabel = elements.contextSelect.selectedOptions[0]?.textContent;
+  const reasoningLabel = elements.reasoningSelect.value && elements.reasoningSelect.selectedOptions[0]?.textContent;
+  elements.modelOptionsSummary.textContent = [contextLabel, reasoningLabel].filter(Boolean).join(" · ") || "Options";
+  renderSessionCreditLimit(conversation);
   const reloadDisabled = !canReloadMcp(conversation);
   elements.reconnectTools.disabled = reloadDisabled;
+}
+
+function hasReachedSessionCreditLimit(conversation) {
+  return conversation.creditLimit !== null &&
+    Number.isFinite(conversation.usage.aicNano) &&
+    conversation.usage.aicNano / 1_000_000_000 >= conversation.creditLimit;
+}
+
+function renderSessionCreditLimit(conversation) {
+  const limit = conversation.creditLimit;
+  const reached = hasReachedSessionCreditLimit(conversation);
+  const supported = state.capabilities.sessionCapabilities.creditLimit === true;
+  const label = limit === null ? "Limit" : `${limit.toLocaleString()} cr`;
+  elements.sessionLimitSummary.textContent = label;
+  elements.sessionLimitButton.dataset.reached = String(reached);
+  elements.sessionLimitButton.setAttribute("aria-label", limit === null
+    ? "Set the session credit limit"
+    : `${reached ? creditLimitStatus : "Session credit limit"}: ${label}`);
+  elements.sessionLimitButton.title = !supported
+    ? "Restart Copilot Web to enable session credit limits."
+    : reached
+      ? `${creditLimitStatus}. Raise or remove the limit to continue.`
+      : limit === null ? "Set the session credit limit" : "Change the session credit limit";
+  elements.sessionLimitButton.disabled = !supported || conversation.loading ||
+    conversation.configurationBusy || promptIsActive(conversation);
+}
+
+function positionModelOptions() {
+  const { left, top } = elements.modelOptionsButton.getBoundingClientRect();
+  elements.modelOptions.style.setProperty("--options-left", `${left}px`);
+  elements.modelOptions.style.setProperty("--options-bottom", `${window.innerHeight - top + 6}px`);
+}
+
+async function changeSessionCreditLimit(limit) {
+  const conversation = currentComposerConversation();
+  if (!conversation.sessionId) {
+    if (conversationCreationPromises.has(conversation)) {
+      elements.sessionLimitError.textContent = "Wait for the conversation to finish starting before changing the limit.";
+      elements.sessionLimitError.hidden = false;
+      return;
+    }
+    conversation.creditLimit = limit;
+    conversation.creationRequest = null;
+    renderSessionCreditLimit(conversation);
+    elements.sessionLimitDialog.close();
+    return;
+  }
+
+  if (conversation.configurationBusy) {
+    return;
+  }
+  elements.sessionLimitSave.disabled = true;
+  elements.sessionLimitRemove.disabled = true;
+  elements.sessionLimitError.hidden = true;
+  const revision = conversation.usageRevision;
+  setConfigurationBusy(true, conversation);
+  let saved = false;
+  try {
+    const { usage } = await api(`/api/sessions/${encodeURIComponent(conversation.sessionId)}/credit-limit`, {
+      method: "POST",
+      body: JSON.stringify({ creditLimit: limit })
+    });
+    applySessionUsage(usage, conversation, revision);
+    if (conversation.status?.startsWith(creditLimitStatus) && !hasReachedSessionCreditLimit(conversation)) {
+      setStatus("Ready", conversation);
+    }
+    saved = true;
+  } catch (error) {
+    if (elements.sessionLimitDialog.open) {
+      elements.sessionLimitError.textContent = error.message;
+      elements.sessionLimitError.hidden = false;
+    } else {
+      showError(error, conversation);
+    }
+  } finally {
+    setConfigurationBusy(false, conversation);
+    elements.sessionLimitSave.disabled = false;
+    elements.sessionLimitRemove.disabled = false;
+  }
+  if (saved) {
+    elements.sessionLimitDialog.close();
+  }
 }
 
 function applySessionSetup(result, context, conversation = activeConversation() ?? state.composer) {
@@ -2956,6 +3057,7 @@ function renderUsage(conversation = activeConversation()) {
     size: null
   };
   const hasAicUsage = Number.isFinite(aicNano);
+  const creditLimit = conversation?.creditLimit ?? null;
   const hasContextUsage = Number.isFinite(used) &&
     used >= 0 &&
     Number.isFinite(size) &&
@@ -2964,16 +3066,23 @@ function renderUsage(conversation = activeConversation()) {
   elements.usageAicMetric.hidden = !hasAicUsage;
   elements.usageContextMetric.hidden = !hasContextUsage;
   elements.usageSummary.hidden = false;
-  elements.usageAicDetails.textContent = Number.isFinite(sessionAicNano)
-    ? branchUsageDetails(inheritedAicNano, sessionAicNano, aicLimit)
-    : "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
+  elements.usageAicDetails.textContent = creditLimit !== null
+    ? "Reported AI credits used in this conversation against its Copilot Web limit."
+    : Number.isFinite(sessionAicNano)
+      ? branchUsageDetails(inheritedAicNano, sessionAicNano, aicLimit)
+      : "Cumulative AI credits used in this session; when a session limit is shown, format is used / limit.";
   elements.usageContextDetails.textContent =
     "Latest ACP-reported context usage: tokens used / total context-window size.";
   renderQuota();
+  if (conversation) {
+    renderSessionCreditLimit(conversation);
+  }
   if (hasAicUsage) {
-    elements.usageAic.textContent = Number.isFinite(sessionAicNano) && Number.isFinite(aicLimit)
-      ? `${formatAic(aicNano)} cr · session ${formatAic(sessionAicNano)} / ${formatAic(aicLimit)} cr`
-      : `${formatAic(aicNano)}${Number.isFinite(aicLimit) ? ` / ${formatAic(aicLimit)}` : ""} cr`;
+    elements.usageAic.textContent = creditLimit !== null
+      ? `${formatAic(aicNano)} / ${creditLimit.toLocaleString()} cr`
+      : Number.isFinite(sessionAicNano) && Number.isFinite(aicLimit)
+        ? `${formatAic(aicNano)} cr · session ${formatAic(sessionAicNano)} / ${formatAic(aicLimit)} cr`
+        : `${formatAic(aicNano)}${Number.isFinite(aicLimit) ? ` / ${formatAic(aicLimit)}` : ""} cr`;
   }
   if (hasContextUsage) {
     elements.usageContext.textContent =
@@ -3039,6 +3148,9 @@ function applySessionUsage(value, conversation, expectedRevision) {
       : null
   };
   conversation.usage = usage;
+  conversation.creditLimit = Number.isSafeInteger(value.creditLimit) && value.creditLimit >= 30
+    ? value.creditLimit
+    : null;
   if (usage.aicNano !== previousUsage.aicNano || usage.aicLimit !== previousUsage.aicLimit) {
     void refreshQuota();
   }
@@ -7324,16 +7436,20 @@ function finishRecoveredPrompt(
   if (typeof completion.error === "string" && completion.error.length > 0) {
     showError(new Error(completion.error), conversation);
   } else {
-    setStatus(
-      completion.stopReason === "cancelled" ? "Cancelled" : "Ready",
-      conversation
-    );
+    setStatus(promptCompletionStatus(completion.stopReason), conversation);
   }
   void refreshSessions().catch((error) => showError(error, conversation));
   if (conversation.promptQueue.length > 0) {
     void drainPromptQueue(conversation);
   }
   return true;
+}
+
+function promptCompletionStatus(reason) {
+  if (reason === creditLimitStopReason) {
+    return creditLimitStatus;
+  }
+  return reason === "cancelled" ? "Cancelled" : "Ready";
 }
 
 function scheduleRecoveredPromptPolling(conversation = activeConversation()) {
@@ -8885,6 +9001,7 @@ async function restorePendingSendQueue(entries, initialComposer) {
           headers: submissionHeaders(pending.creation.id, pending.scope),
           body: JSON.stringify(pending.creation.body)
         });
+        confirmCreatedCreditLimit(pending.creation.body, created);
         pending.sessionId = created.session.sessionId;
         savePendingSend(pending);
       }
@@ -9082,6 +9199,7 @@ async function startNewConversation({ discardDraft = false } = {}) {
   // Settings stay with a composer once it is promoted, or being promoted, to a session.
   const pendingContext = state.composer.sessionContext;
   const pendingConfigOverrides = { ...state.composer.configOverrides };
+  const pendingCreditLimit = state.composer.creditLimit;
   const preserveSettings = !discardDraft &&
     state.composer.sessionId === null &&
     !conversationCreationPromises.has(state.composer) &&
@@ -9100,6 +9218,7 @@ async function startNewConversation({ discardDraft = false } = {}) {
   state.composer.activeSessionIsNew = true;
   if (preserveSettings) {
     state.composer.configOverrides = pendingConfigOverrides;
+    state.composer.creditLimit = pendingCreditLimit;
   } else {
     changesPanel?.forgetComposerRepository();
   }
@@ -9146,9 +9265,16 @@ function ensureNewConversationRequest(conversation) {
       body: {
         context: state.selectedContext,
         configOverrides: selectedNewSessionConfigOverrides(conversation),
+        ...(conversation.creditLimit === null ? {} : { creditLimit: conversation.creditLimit }),
         ...(repository ? { repository } : {})
       }
     };
+  }
+}
+
+function confirmCreatedCreditLimit(body, result) {
+  if (body.creditLimit != null && result.usage?.creditLimit !== body.creditLimit) {
+    throw new Error("The server did not apply the session credit limit. Restart Copilot Web before sending.");
   }
 }
 
@@ -9178,18 +9304,21 @@ async function createServerConversationInternal(sourceConversation) {
   const creationRequest = promoteComposer ? sourceConversation.creationRequest : null;
   // Replacing an empty conversation keeps the repository picked for it.
   const repository = promoteComposer ? null : changesPanel?.repositoryForPrompt(previousSessionId) ?? null;
+  const body = creationRequest?.body ?? {
+    context,
+    configOverrides,
+    ...(sourceConversation.creditLimit === null ? {} : { creditLimit: sourceConversation.creditLimit }),
+    ...(repository ? { repository } : {})
+  };
   try {
     const result = await api("/api/sessions", {
       method: "POST",
       ...(creationRequest ? {
         headers: submissionHeaders(creationRequest.id, state.requestScope)
       } : {}),
-      body: JSON.stringify(creationRequest?.body ?? {
-        context,
-        configOverrides,
-        ...(repository ? { repository } : {})
-      })
+      body: JSON.stringify(body)
     });
+    confirmCreatedCreditLimit(body, result);
     sourceConversation.creationRequest = null;
     if (currentComposerConversation() === sourceConversation) {
       persistComposerDraft();
@@ -9221,6 +9350,7 @@ async function createServerConversationInternal(sourceConversation) {
     resetRecoveredPrompt(conversation);
     resetStreamTracking(conversation);
     resetUsage(conversation);
+    applySessionUsage(result.usage, conversation);
     state.newSessionDefaults = result.newSessionDefaults ?? state.newSessionDefaults;
     state.nativeMessageHistoryAvailable =
       result.nativeMessageHistoryAvailable === true;
@@ -10041,7 +10171,7 @@ async function drainPromptQueue(conversation = activeConversation()) {
         if (conversation.promptRunId !== runId) {
           return;
         }
-        finalStatus = result.stopReason === "cancelled" ? "Cancelled" : "Ready";
+        finalStatus = promptCompletionStatus(result.stopReason);
         if (result.stopReason !== "cancelled") {
           applyFallbackConversationTitle(queuedPrompt, conversation);
         }
@@ -10051,8 +10181,8 @@ async function drainPromptQueue(conversation = activeConversation()) {
         }
         conversation.cancelRequested = false;
       } catch (error) {
-        if (queuedPrompt.pendingSend && error.code === "server-restarted") {
-          // The restarted server never received it; keep it for explicit review instead.
+        if (queuedPrompt.pendingSend && (error.code === "server-restarted" || error.code === creditLimitStopReason)) {
+          // Neither rejection sent this message to Copilot.
           retainPendingSendForReview(queuedPrompt.pendingSend, conversation);
         } else if (queuedPrompt.pendingSend && error.status) {
           forgetPendingSend(queuedPrompt.pendingSend.id, conversation);
@@ -10060,7 +10190,7 @@ async function drainPromptQueue(conversation = activeConversation()) {
         if (conversation.promptRunId !== runId) {
           return;
         }
-        finalStatus = "Something went wrong";
+        finalStatus = error.code === creditLimitStopReason ? creditLimitStatus : "Something went wrong";
         showError(error, conversation);
         conversation.cancelRequested = false;
       } finally {
@@ -10150,6 +10280,11 @@ async function submitPrompt() {
   }
   if (conversation.sessionId && workingDirectoryChangesInFlight.has(conversation.sessionId)) {
     setStatus("Wait for the working directory to change before sending", conversation);
+    return;
+  }
+  if (hasReachedSessionCreditLimit(conversation)) {
+    setStatus(`${creditLimitStatus}. Raise or remove it to send.`, conversation);
+    elements.sessionLimitButton.focus();
     return;
   }
   const displayText = text.trim()
@@ -10942,6 +11077,16 @@ elements.sidebarResizer.addEventListener("keydown", handleSidebarResizerKeydown)
 window.addEventListener("resize", () => {
   applySidebarWidth(preferredSidebarWidth);
 });
+const modelOptionsResizeObserver = new ResizeObserver(positionModelOptions);
+elements.modelOptions.addEventListener("beforetoggle", (event) => {
+  if (event.newState === "open") {
+    positionModelOptions();
+    modelOptionsResizeObserver.observe(elements.composer);
+    modelOptionsResizeObserver.observe(elements.composer.parentElement);
+  } else {
+    modelOptionsResizeObserver.disconnect();
+  }
+});
 elements.modelSelect.addEventListener("change", () => {
   void changeConfigOption("model", elements.modelSelect.value);
 });
@@ -10950,6 +11095,23 @@ elements.contextSelect.addEventListener("change", () => {
 });
 elements.reasoningSelect.addEventListener("change", () => {
   void changeConfigOption("reasoning_effort", elements.reasoningSelect.value);
+});
+elements.sessionLimitButton.addEventListener("click", () => {
+  const limit = currentComposerConversation().creditLimit;
+  elements.sessionLimitInput.value = limit ?? "";
+  elements.sessionLimitRemove.hidden = limit === null;
+  elements.sessionLimitError.hidden = true;
+  elements.sessionLimitDialog.showModal();
+});
+elements.sessionLimitForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void changeSessionCreditLimit(elements.sessionLimitInput.valueAsNumber);
+});
+elements.sessionLimitRemove.addEventListener("click", () => {
+  void changeSessionCreditLimit(null);
+});
+elements.sessionLimitCancel.addEventListener("click", () => {
+  elements.sessionLimitDialog.close();
 });
 elements.agentToggle.addEventListener("click", () => {
   setAgentOptionsExpanded(elements.agentToggle.getAttribute("aria-expanded") !== "true");
