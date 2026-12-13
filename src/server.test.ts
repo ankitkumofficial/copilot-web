@@ -196,11 +196,11 @@ function emitNativePrompt(request, sessionId, reply) {
   const assistantMessageId = require("node:crypto").randomUUID();
   const attachments = prompt.flatMap((block) => {
     if (block.type === "image") {
+      // The SDK exposes the CLI's image as a temporary file reference with no image data.
       return [{
-        type: "blob",
-        displayName: "prompt-image.png",
-        mimeType: block.mimeType,
-        data: block.data
+        type: "file",
+        path: "/tmp/acp-resource-deleted.png",
+        displayName: "acp-resource-deleted.png"
       }];
     }
     if (block.type === "resource") {
@@ -2983,6 +2983,54 @@ test("stores non-image attachments for history and removes them with the convers
   assert.equal(deleted.status, 200);
   assert.deepEqual(await deleted.json(), { deleted: true });
   assert.equal(existsSync(sessionDirectory), false);
+});
+
+test("restores images from CLI asset references on reload and after server restart", async (t) => {
+  const server = await startTestServer(t, { nativeMessages: true, nativeHistory: {} });
+  const image = {
+    name: "diagram.png",
+    mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
+  };
+  const file = {
+    name: "notes.txt",
+    mimeType: "text/plain",
+    data: Buffer.from("notes").toString("base64")
+  };
+  assert.equal((await server.post("messages", {
+    text: "Prompt with image and file",
+    attachments: [image, file]
+  })).status, 200);
+  const renamedImage = { ...image, name: "same-image-different-name.png" };
+  assert.equal((await server.post("messages", { attachments: [renamedImage] })).status, 200);
+  assert.equal((await server.post("messages", { text: "Prompt without attachments" })).status, 200);
+
+  const checkHistory = async (target: typeof server, body: JsonObject) => {
+    const response = await target.post("load", body);
+    assert.equal(response.status, 200);
+    const loaded: unknown = await response.json();
+    assert.ok(isRecord(loaded) && Array.isArray(loaded.nativeMessages));
+    const users = loaded.nativeMessages.filter(isRecord).filter((message) => message.role === "user");
+    assert.deepEqual(users.map(({ content, attachments }) => ({ content, attachments })), [
+      { content: "Prompt with image and file", attachments: [image, file] },
+      { content: "", attachments: [renamedImage] },
+      { content: "Prompt without attachments", attachments: [] }
+    ]);
+  };
+  await checkHistory(server, { historyPaging: true });
+
+  const history: unknown = await server.nativeHistory();
+  assert.ok(isRecord(history));
+  const events = history[server.sessionId];
+  assert.ok(Array.isArray(events));
+  await server.stop();
+  const restarted = await startTestServer(t, {
+    existingSession: true,
+    nativeHistory: { events: events.filter(isRecord) },
+    reuseDirectory: server.directory
+  });
+  await checkHistory(restarted, { historyPaging: true });
+  await checkHistory(restarted, { context: "default" });
 });
 
 test("restores stored non-image attachment contents from persisted CLI references", async (t) => {
@@ -10756,6 +10804,36 @@ test("previews pending image attachments before sending", {
     !document.querySelector("#image-preview-image").hasAttribute("src")`);
   await evaluate(`document.querySelector("#attachment-list .attachment-remove").click()`);
   await waitFor(`document.querySelector("#attachment-list").children.length === 0`);
+});
+
+test("keeps a sent image attachment visible after a page refresh", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { nativeMessages: true, nativeHistory: {} });
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const sessionButton = `button.session-item[data-session-id="${server.sessionId}"]`;
+  await waitFor(`Boolean(document.querySelector('${sessionButton}'))`);
+  await evaluate(`document.querySelector('${sessionButton}').click()`);
+  await waitFor(`document.querySelector("#attach-files").disabled === false`);
+  const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=";
+  await evaluate(`
+    const files = new DataTransfer();
+    const bytes = Uint8Array.from(atob("${data}"), (character) => character.charCodeAt(0));
+    files.items.add(new File([bytes], "diagram.png", { type: "image/png" }));
+    const input = document.querySelector("#file-input");
+    input.files = files.files;
+    input.dispatchEvent(new Event("change"));
+  `);
+  await waitFor(`!document.querySelector("#send-prompt").disabled`);
+  await evaluate(`document.querySelector("#send-prompt").click()`);
+  const imageIsVisible = `(() => {
+    const image = document.querySelector(".message.user img[alt='diagram.png']");
+    return image?.getAttribute("src") === "data:image/png;base64,${data}" && image.naturalWidth > 0;
+  })()`;
+  await waitFor(`(${imageIsVisible}) && document.querySelector("#cancel-prompt").disabled`);
+  await reload();
+  await waitFor(imageIsVisible);
 });
 
 test("accepts arbitrary files from the picker and drag-and-drop", {

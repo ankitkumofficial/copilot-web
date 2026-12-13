@@ -211,6 +211,8 @@ interface BusyPrompt {
   nativeAssistantHasContent?: boolean;
   acpAssistantUpdates?: JsonObject[];
   attachments?: Map<string, StoredAttachment>;
+  messageAttachments?: StoredAttachment[];
+  attachmentLink?: Promise<void>;
   cancelController: AbortController;
   creditLimitCancellation?: Promise<string | undefined>;
   reloadingMcp: boolean;
@@ -1602,6 +1604,8 @@ function parsePrompt(
     if (totalAttachmentBytes > maximumPromptAttachmentTotalBytes) {
       throw new HttpError(413, "Attachments exceed the 16 MB total size limit");
     }
+    const storedAttachment = { name, mimeType, data: attachment.data };
+    storedAttachments.push(storedAttachment);
 
     if (mimeType.startsWith("image/")) {
       if (!capabilities.promptCapabilities.image) {
@@ -1618,8 +1622,6 @@ function parsePrompt(
     if (!capabilities.promptCapabilities.embeddedContext) {
       throw new HttpError(409, "This Copilot agent does not support file attachments");
     }
-    const storedAttachment = { name, mimeType, data: attachment.data };
-    storedAttachments.push(storedAttachment);
     prompt.push({
       type: "resource",
       resource: {
@@ -1788,10 +1790,6 @@ async function main(): Promise<void> {
     allowAll
   });
   await copilotHistory.initialize();
-  const historyPager = new HistoryPager(async (request) => attachmentStore.hydratePage(
-    request.sessionId,
-    await copilotHistory.readPage(request)
-  ));
 
   // Set by the terminal block below; stays disabled if the terminal cannot start.
   let terminalCapability: { enabled: boolean; reason?: string; max?: number; defaultDirectory?: string } = { enabled: false };
@@ -1828,6 +1826,11 @@ async function main(): Promise<void> {
   const replayingSessions = new Map<string, JsonObject[] | null>();
   const fallbackReplayTails = new Map<string, JsonObject[]>();
   const busySessions = new Map<string, BusyPrompt>();
+  const historyPager = new HistoryPager(async (request) => {
+    const page = await copilotHistory.readPage(request);
+    await busySessions.get(request.sessionId)?.attachmentLink;
+    return attachmentStore.hydratePage(request.sessionId, page);
+  });
   const sessionPromptState = (sessionId: string) => {
     const prompt = busySessions.get(sessionId);
     return {
@@ -2309,7 +2312,11 @@ async function main(): Promise<void> {
     const liveEventId = typeof event.id === "string" && event.id
       ? undefined
       : `live:${randomBytes(12).toString("hex")}`;
-    const nativeEvent = hydrateAttachmentEvent(event, (id) => prompt?.attachments?.get(id));
+    const messageAttachments = event.type === "user.message" && prompt?.dispatched && (
+      prompt.nativeUserMessageId === undefined ||
+      (isRecord(event.data) && event.data.messageId === prompt.nativeUserMessageId)
+    ) ? prompt.messageAttachments : undefined;
+    const nativeEvent = hydrateAttachmentEvent(event, (id) => prompt?.attachments?.get(id), messageAttachments);
     const message = applyNativeMessageEvent(nativeMessageState(sessionId), nativeEvent, {
       ...(prompt?.clientPromptId ? { clientPromptId: prompt.clientPromptId } : {}),
       ...(liveEventId ? { liveEventId } : {})
@@ -2325,6 +2332,15 @@ async function main(): Promise<void> {
       if (message.role === "user") {
         prompt.nativeUserMessageId = message.messageId;
         prompt.lastVisibleNativeMessageId = message.messageId;
+        if (messageAttachments && !prompt.attachmentLink) {
+          prompt.attachmentLink = attachmentStore.linkMessage(
+            sessionId, message.messageId, messageAttachments
+          ).catch((error: unknown) => {
+            console.warn(`[attachments] Unable to link attachments for ${sessionId}/${message.messageId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`);
+          });
+        }
       } else if (message.content.trim().length > 0) {
         prompt.nativeAssistantHasContent = true;
         if (!historyRecovered) {
@@ -2430,9 +2446,10 @@ async function main(): Promise<void> {
     let read = nativeHistoryReads.get(sessionId);
     if (!read) {
       read = {
-        promise: copilotHistory.read(sessionId).then((events) => (
-          attachmentStore.hydrateEvents(sessionId, events)
-        )),
+        promise: copilotHistory.read(sessionId).then(async (events) => {
+          await busySessions.get(sessionId)?.attachmentLink;
+          return attachmentStore.hydrateEvents(sessionId, events);
+        }),
         bufferedEvents: [],
         consumers: 0
       };
@@ -2929,7 +2946,10 @@ async function main(): Promise<void> {
       persistenceWarnings.push(`${label}: ${detail(error)}`);
     });
     await copyState("conversation title", () => persistSessionTitleOverride(branchId, title));
-    await copyState("attachments", () => attachmentStore.copySession(source.sessionId, branchId));
+    await copyState("attachments", async () => {
+      await busySessions.get(source.sessionId)?.attachmentLink;
+      await attachmentStore.copySession(source.sessionId, branchId);
+    });
     const record = repositoryRecords.get(source.sessionId);
     if (record !== undefined) {
       await copyState("repository records", () => persistRepositoryRecord(branchId, { ...record }));
@@ -4357,6 +4377,9 @@ async function main(): Promise<void> {
             busyPrompt.attachments = new Map(storedAttachments.map((attachment) => (
               [attachmentId(attachment), attachment]
             )));
+            if (prompt.some((content) => content.type === "image")) {
+              busyPrompt.messageAttachments = storedAttachments;
+            }
             await attachmentStore.save(sessionId, storedAttachments).catch((error: unknown) => {
               console.warn(
                 `[attachments] Unable to store attachments for ${sessionId}; they will not be restored after reload: ${
@@ -4424,6 +4447,7 @@ async function main(): Promise<void> {
           }
           throw error;
         } finally {
+          await busyPrompt.attachmentLink;
           if (busySessions.get(sessionId)?.promptId === promptId) {
             if (nativePipelineModes.get(sessionId) === true) {
               // Commands such as /mcp reload record no native messages, so their output has no

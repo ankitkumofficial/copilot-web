@@ -15,6 +15,7 @@ const attachmentUriPrefix = "urn:copilot-web:attachment:";
 // from the resource URI by replacing characters other than letters, digits, "." and "-" with "_".
 const attachmentReferencePattern =
   /^urn[:_]copilot-web[:_]attachment[:_]([0-9a-f]{64})(?:[:_]|$)/;
+const storedAttachmentIdPattern = /^[0-9a-f]{64}$/;
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export function attachmentId(attachment: StoredAttachment): string {
@@ -42,6 +43,19 @@ export function attachmentReferenceId(value: unknown): string | undefined {
   return undefined;
 }
 
+function referencedMessageId(event: unknown): string | undefined {
+  if (!isRecord(event) || event.type !== "user.message" || !isRecord(event.data)) {
+    return undefined;
+  }
+  const { messageId, attachments } = event.data;
+  // The SDK exposes images as temp file references without their bytes or asset IDs.
+  return typeof messageId === "string" && Array.isArray(attachments) &&
+    attachments.some((attachment: unknown) =>
+      isRecord(attachment) && attachment.type === "file" && !attachment.data &&
+      !attachmentReferenceId(attachment))
+    ? messageId : undefined;
+}
+
 function referenceIds(events: readonly unknown[]): Set<string> {
   const ids = new Set<string>();
   for (const event of events) {
@@ -61,10 +75,19 @@ function referenceIds(events: readonly unknown[]): Set<string> {
 
 export function hydrateAttachmentEvent<T>(
   event: T,
-  resolve: (id: string) => StoredAttachment | undefined
+  resolve: (id: string) => StoredAttachment | undefined,
+  messageAttachments?: readonly StoredAttachment[]
 ): T {
   if (!isRecord(event) || event.type !== "user.message" || !isRecord(event.data)) {
     return event;
+  }
+  if (messageAttachments?.length) {
+    return {
+      ...event,
+      data: { ...event.data, attachments: messageAttachments.map((item) => ({
+        displayName: item.name, mimeType: item.mimeType, data: item.data
+      })) }
+    } as T;
   }
   const attachments = event.data.attachments;
   if (!Array.isArray(attachments)) {
@@ -104,7 +127,7 @@ function parseStoredAttachment(value: unknown): StoredAttachment | undefined {
   return { name: value.name, mimeType: value.mimeType, data: value.data };
 }
 
-// Display-only copies of non-image prompt attachments, which Copilot CLI history does not retain.
+// Display-only copies of prompt attachments whose bytes are missing from Copilot CLI history.
 export class AttachmentStore {
   public constructor(private readonly directory: string) {}
 
@@ -122,20 +145,53 @@ export class AttachmentStore {
     const directory = this.sessionDirectory(sessionId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     for (const attachment of attachments) {
-      const file = path.join(directory, `${attachmentId(attachment)}.json`);
-      const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
-      try {
-        await writeFile(temporary, JSON.stringify(attachment), { mode: 0o600 });
-        await rename(temporary, file);
-      } catch (error) {
-        await rm(temporary, { force: true }).catch(() => {});
-        throw error;
+      await this.write(path.join(directory, `${attachmentId(attachment)}.json`), attachment);
+    }
+  }
+
+  private async write(file: string, value: unknown): Promise<void> {
+    const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+      await rename(temporary, file);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
+  private messageFile(sessionId: string, messageId: string): string {
+    const key = createHash("sha256").update(messageId).digest("hex");
+    return path.join(this.sessionDirectory(sessionId), `message-${key}.json`);
+  }
+
+  public async linkMessage(
+    sessionId: string, messageId: string, attachments: readonly StoredAttachment[]
+  ): Promise<void> {
+    await this.write(this.messageFile(sessionId, messageId), attachments.map(attachmentId));
+  }
+
+  private async loadMessage(sessionId: string, messageId: string): Promise<string[] | undefined> {
+    try {
+      const ids: unknown = JSON.parse(await readFile(this.messageFile(sessionId, messageId), "utf8"));
+      if (!Array.isArray(ids) || !ids.every((id: unknown) => (
+        typeof id === "string" && storedAttachmentIdPattern.test(id)
+      ))) {
+        throw new Error("Invalid stored message attachments");
       }
+      return ids;
+    } catch (error) {
+      if (!(isRecord(error) && error.code === "ENOENT")) {
+        console.warn(`[attachments] Unable to restore attachments for message ${messageId} in ${sessionId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`);
+      }
+      return undefined;
     }
   }
 
   public async load(sessionId: string, id: string): Promise<StoredAttachment | undefined> {
-    if (!/^[0-9a-f]{64}$/.test(id)) {
+    if (!storedAttachmentIdPattern.test(id)) {
       return undefined;
     }
     let content: string;
@@ -158,6 +214,17 @@ export class AttachmentStore {
 
   public async hydrateEvents<T>(sessionId: string, events: readonly T[]): Promise<T[]> {
     const ids = referenceIds(events);
+    const messageIds = new Set(events.map(referencedMessageId).filter((id) => id !== undefined));
+    const links = new Map<string, string[]>();
+    await Promise.all([...messageIds].map(async (messageId) => {
+      const linked = await this.loadMessage(sessionId, messageId);
+      if (linked) {
+        links.set(messageId, linked);
+        for (const id of linked) {
+          ids.add(id);
+        }
+      }
+    }));
     if (ids.size === 0) {
       return [...events];
     }
@@ -176,7 +243,14 @@ export class AttachmentStore {
         );
       }
     }));
-    return events.map((event) => hydrateAttachmentEvent(event, (id) => resolved.get(id)));
+    return events.map((event) => {
+      const messageId = referencedMessageId(event);
+      const attachments = messageId === undefined ? undefined : links.get(messageId)?.flatMap((id) => {
+        const stored = resolved.get(id);
+        return stored ? [stored] : [];
+      });
+      return hydrateAttachmentEvent(event, (id) => resolved.get(id), attachments);
+    });
   }
 
   public async hydratePage(sessionId: string, page: unknown): Promise<unknown> {

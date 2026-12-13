@@ -631,16 +631,14 @@ Reloading the page restores the screen of a running terminal.
   support from the active agent; other file types require embedded-context
   support. Copilot CLI stores non-image attachments as temporary files with
   generated names, so the model does not see the original filename and file
-  types without a known extension are saved as `.bin`. Copilot CLI history
-  does not keep the contents of non-image attachments, so Copilot Web stores a
-  display-only copy in `~/.copilot-web/attachments/<conversation-id>/` and
-  restores the file name, type, and contents after a reload or refresh. The
-  copy is identified by a content hash embedded in the attachment's resource
-  URI, verified when read, and deleted when the conversation is deleted from
-  Copilot Web; conversations deleted outside Copilot Web leave their copies
-  in place. Non-image
-  attachments sent before this feature, or whose stored copy is missing, are
-  not shown again.
+  types without a known extension are saved as `.bin`. When Copilot CLI history
+  retains only a temporary file reference, Copilot Web restores the attachment
+  from a display-only copy in `~/.copilot-web/attachments/<conversation-id>/`.
+  Images are linked to the sent message; other files can also be matched by
+  a hash in their resource URI. Copies are verified when read and removed
+  when the conversation is deleted from Copilot Web. Conversations deleted
+  outside Copilot Web leave their copies in place. Attachments with neither
+  inline data nor a stored copy cannot be shown again.
 - Long-running prompt turns remain active until Copilot completes, the user
   cancels them, or a new prompt requests an interruption; they are not cut off
   by the bridge's short request timeout. A turn is stopped with a message when
