@@ -10523,11 +10523,6 @@ async function submitPrompt() {
     elements.sessionLimitButton.focus();
     return;
   }
-  const displayText = text.trim()
-    ? text
-    : selections.length > 0 && !selections.some((selection) => selection.question)
-      ? "Please explain these selected passages."
-      : text;
   const attachments = attachmentReferences.map((attachment) => ({ ...attachment }));
   const capabilityError = attachmentCapabilityError(attachments);
   if (capabilityError) {
@@ -10564,7 +10559,7 @@ async function submitPrompt() {
     // A pending working-directory note goes with the first normal message after a change, never with a slash command.
     const pendingDirectory = conversation.sessionId ? pendingWorkingDirectoryNote(conversation.sessionId) : null;
     const attachNote = Boolean(pendingDirectory) && !text.trimStart().startsWith("/");
-    const selectedPrompt = promptWithSelections(displayText, selections);
+    const selectedPrompt = promptWithSelections(text, selections);
     const promptText = attachNote
       ? `${workingDirectoryNote(pendingDirectory)}\n\n${selectedPrompt}`
       : selectedPrompt;
@@ -10577,7 +10572,7 @@ async function submitPrompt() {
       creation: conversation.creationRequest,
       sessionId: conversation.sessionId,
       text: promptText,
-      displayText,
+      displayText: text,
       attachments,
       selections
     };
@@ -10597,7 +10592,7 @@ async function submitPrompt() {
     if (!conversation.sessionId) {
       // The message moves from the composer into the conversation while its conversation is created behind it.
       if (pendingSend) {
-        beginFirstPromptPending(conversation, pendingSend, displayText, attachments, selections);
+        beginFirstPromptPending(conversation, pendingSend, text, attachments, selections);
         clearSentDraft(submissionConversation, submission);
         firstPromptHeld = true;
       }
@@ -10650,7 +10645,7 @@ async function submitPrompt() {
       const persisted = persistSelectionMessageMetadata(
         conversation.sessionId,
         promptText,
-        displayText,
+        text,
         selections,
         pendingSend?.id
       );
@@ -10665,7 +10660,7 @@ async function submitPrompt() {
     }
     clearSentDraft(conversation, submission);
     firstPromptHeld = false;
-    enqueuePrompt(conversation, promptText, attachments, { displayText, selections, pendingSend });
+    enqueuePrompt(conversation, promptText, attachments, { displayText: text, selections, pendingSend });
   } catch (error) {
     if (pendingSend) {
       if (error.status) {

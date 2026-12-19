@@ -10793,6 +10793,43 @@ test("restores each question from its own prompt when another draft has the same
   ]);
 });
 
+test("sends a selected passage without adding text to a blank prompt", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const server = await startTestServer(t, { profileSessions: true });
+  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const source = "A passage to follow up on.";
+  const promptIdle = `document.querySelector("#send-prompt")?.title === "Send prompt"`;
+  await waitFor(`document.querySelector("#model-select")?.disabled === false &&
+    document.querySelector("#send-prompt")?.disabled === false`);
+  await evaluate(`
+    document.querySelector("#prompt-input").value = ${JSON.stringify(source)};
+    document.querySelector("#prompt-input").dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector("#composer").requestSubmit();
+  `);
+  await waitFor(`${promptIdle} && document.querySelector("#messages").textContent.includes("Done.")`);
+  await selectMessageBody(evaluate, ".message.user .message-body");
+  await waitFor(`!document.querySelector("#selection-actions").hidden`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+  `);
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").value`), "");
+  await evaluate(`document.querySelector("#send-prompt").click()`);
+  const latest = `document.querySelectorAll(".message.user")[1]`;
+  const selectionOnly = `${latest}?.querySelector(".message-selection-summary")?.textContent === "1 selection" &&
+    ${latest}.querySelector(".message-body")?.textContent === ""`;
+  await waitFor(`${promptIdle} && document.querySelector("#messages").textContent.match(/Done\\./g)?.length === 2`);
+  const prompts = (await server.requests()).filter((request) => request.method === "session/prompt");
+  assert.equal(prompts.at(-1)?.text, `Selected passages from the conversation:\nSelection 1:\n> ${source}`);
+  assert.equal(await evaluate(selectionOnly), true);
+
+  await evaluate(`window.beforeSelectionOnlyReload = true`);
+  await command("Page.reload", {}, sessionId);
+  await waitFor(`!window.beforeSelectionOnlyReload && ${selectionOnly}`);
+});
+
 test("restores sent selection chips and source links after a page refresh", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000

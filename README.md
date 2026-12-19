@@ -120,11 +120,12 @@ remote service.
   expands as you type; **Shift+Enter** adds a line. Hover over the arrow to
   see the add and send shortcuts.
   Repeat to add several questions to one message. Leave the question blank to
-  attach just the passage. If you send only inline questions, the cards appear
-  without a separate chat bubble. Composer cards and sent-message cards return to
-  their source and briefly highlight the selected text. If a diff changes while
-  you type, you can still add the original selection. Sent-message formatting
-  is restored after a browser refresh. This formatting is stored in browser
+  attach just the passage. If you leave the main message blank, only the
+  selections and any inline questions are sent. They appear as cards without a
+  separate chat bubble. Composer cards and sent-message cards return to their
+  source and briefly highlight the selected text. If a diff changes while you
+  type, you can still add the original selection. Sent-message formatting is
+  restored after a browser refresh. This formatting is stored in browser
   storage, capped to recent entries, and pruned when a conversation no longer exists.
 - Next to **Ask Copilot**, choose the **EN** or **DE** speaker to read the
   selected text aloud in English or German. Click the same speaker again to
