@@ -1936,6 +1936,12 @@ button:disabled {
   }
 }
 
+.composer-archive-notice {
+  margin: 0 2px 6px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
 .pending-send-review {
   display: flex;
   flex-wrap: wrap;
@@ -2710,6 +2716,10 @@ button:disabled {
   align-items: center;
   gap: 5px;
   container-type: inline-size;
+}
+
+.composer-settings[hidden] {
+  display: none;
 }
 
 .composer-setting {

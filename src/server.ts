@@ -3913,10 +3913,14 @@ async function main(): Promise<void> {
       if (subroute === "archive" && busySessions.has(sessionId)) {
         throw new HttpError(409, "Cannot archive a conversation while it is processing a prompt");
       }
+      if (configuringSessions.has(sessionId)) {
+        throw new HttpError(409, "Conversation is currently updating its settings");
+      }
       const archivedAt = subroute === "archive"
         ? sessionArchive.get(sessionId) ?? new Date().toISOString()
         : undefined;
-      await withSessionOperation(sessionId, () => persistSessionArchive(sessionId, archivedAt));
+      // Do not admit a prompt while the archive change is being saved.
+      await withSessionOperation(sessionId, () => persistSessionArchive(sessionId, archivedAt), true);
       publish("session-archive-updated", { sessionId, archivedAt: archivedAt ?? null }, sessionId);
       jsonResponse(response, 200, { sessionId, archivedAt: archivedAt ?? null });
       return true;
@@ -4300,6 +4304,9 @@ async function main(): Promise<void> {
       const result = await runRequestOnce(request, body, async () => {
         for (let fork = tailForksInFlight.get(sessionId); fork; fork = tailForksInFlight.get(sessionId)) {
           await fork;
+        }
+        if (sessionArchive.has(sessionId)) {
+          throw new HttpError(409, "Restore this conversation before sending a message", "session_archived");
         }
         if (configuringSessions.has(sessionId)) {
           throw new HttpError(409, "Conversation is currently updating its settings");

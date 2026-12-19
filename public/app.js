@@ -27,6 +27,7 @@ const selectionNoticeDurationMs = 4000;
 const contextPreferences = ["default", "long_context"];
 const creditLimitStopReason = "credit_limit_reached";
 const creditLimitStatus = "Session credit limit reached";
+const restoreBeforeSendingMessage = "Restore this conversation before sending a message";
 const maximumAttachmentCount = 10;
 const maximumAttachmentBytes = 8 * 1024 * 1024;
 const maximumAttachmentTotalBytes = 16 * 1024 * 1024;
@@ -900,6 +901,8 @@ const elements = {
   emptyState: document.querySelector("#empty-state"),
   loadingState: document.querySelector("#loading-state"),
   composer: document.querySelector("#composer"),
+  composerArchiveNotice: document.querySelector("#composer-archive-notice"),
+  composerSettings: document.querySelector(".composer-settings"),
   pendingSendReviews: document.querySelector("#pending-send-reviews"),
   input: document.querySelector("#prompt-input"),
   attachmentList: document.querySelector("#attachment-list"),
@@ -1616,6 +1619,7 @@ function applyServerPromptState(sessionId, result, request = null) {
 
 function canReloadMcp(conversation) {
   return Boolean(conversation) &&
+    !conversationIsArchived(conversation) &&
     !conversationIsPaused(conversation) &&
     !conversation.loading &&
     !conversation.configurationBusy &&
@@ -1846,9 +1850,7 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false, { re
   composer.configRepository = repository;
   if (loadingComposerDefaults) {
     composer.configurationBusy = true;
-    elements.send.disabled = composer.loading ||
-      composer.configurationBusy ||
-      composer.attachmentBusy;
+    renderPromptControls(composer);
   }
   renderConfigurationControls();
   try {
@@ -1911,9 +1913,7 @@ async function loadContextDefaults(context, resetToCopilotDefaults = false, { re
     ) {
       composer.configurationBusy = false;
       if (currentComposerConversation() === composer) {
-        elements.send.disabled = composer.loading ||
-          composer.configurationBusy ||
-          composer.attachmentBusy;
+        renderPromptControls(composer);
       }
       renderConfigurationControls();
     }
@@ -2461,6 +2461,12 @@ function promptIsActive(conversation = activeConversation()) {
   return Boolean(conversation && (conversation.busy || conversation.recoveredPrompt));
 }
 
+function conversationIsArchived(conversation) {
+  return Boolean(conversation?.sessionId) && state.sessions.some((session) => (
+    session.sessionId === conversation.sessionId && session.archivedAt
+  ));
+}
+
 function conversationIsPaused(conversation) {
   return serverPromptStates.get(conversation?.sessionId)?.paused === true;
 }
@@ -2473,20 +2479,27 @@ function conversationIsReplying(conversation = activeConversation()) {
 function renderPromptControls(conversation = currentComposerConversation()) {
   const prompt = serverPromptStates.get(conversation.sessionId);
   const active = promptIsActive(conversation);
+  const archived = conversationIsArchived(conversation);
   const paused = prompt?.paused === true;
   const label = active && !paused
     ? "Interrupt current prompt and send"
     : "Send prompt";
+  elements.composerArchiveNotice.hidden = !archived;
+  if (archived && !elements.composerSettings.hidden) {
+    elements.composerSettings.querySelector(":popover-open")?.hidePopover();
+  }
+  elements.composerSettings.hidden = archived;
+  elements.input.disabled = archived || conversation.loading;
   elements.send.title = label;
   elements.send.setAttribute("aria-label", label);
-  elements.send.disabled = conversation.loading || conversation.configurationBusy ||
+  elements.send.disabled = archived || conversation.loading || conversation.configurationBusy ||
     conversation.attachmentBusy || paused || conversation.pauseRequest !== null;
   elements.cancel.disabled = !active || paused || conversation.pauseRequest !== null;
   const pauseLabel = paused ? "Resume conversation" : "Pause conversation";
   elements.pause.dataset.paused = String(paused);
   elements.pause.title = pauseLabel;
   elements.pause.setAttribute("aria-label", pauseLabel);
-  elements.pause.disabled = conversation.loading || conversation.configurationBusy ||
+  elements.pause.disabled = archived || conversation.loading || conversation.configurationBusy ||
     conversation.pauseRequest !== null || conversation.cancelRequested ||
     (paused ? active || prompt.busy : !prompt?.pauseAvailable);
 }
@@ -2508,7 +2521,8 @@ function setStatus(message, conversation = activeConversation() ?? state.compose
 }
 
 function renderVoiceInputControl() {
-  const ready = !currentComposerConversation().loading;
+  const conversation = currentComposerConversation();
+  const ready = !conversation.loading && !conversationIsArchived(conversation);
   renderDictationControl(elements.voiceInput, elements.voiceInputStatus, elements.input, ready);
   renderDictationControl(
     elements.selectionQuestionMic,
@@ -2809,7 +2823,7 @@ function startVoiceInput(input) {
   }
   const conversation = currentComposerConversation();
   const owner = input === elements.input ? input : selectionQuestion;
-  if (!owner || conversation.loading) {
+  if (!owner || conversation.loading || conversationIsArchived(conversation)) {
     return;
   }
   stopSelectionSpeech();
@@ -3310,11 +3324,14 @@ function readFileAsBase64(file) {
   });
 }
 
-function updateAttachmentControls() {
-  const conversation = currentComposerConversation();
-  const disabled = conversation.loading ||
+function attachmentInputBlocked(conversation) {
+  return conversationIsArchived(conversation) || conversation.loading ||
     conversation.configurationBusy ||
     conversation.attachmentBusy;
+}
+
+function updateAttachmentControls() {
+  const disabled = attachmentInputBlocked(currentComposerConversation());
   elements.attachFiles.disabled = disabled;
   elements.fileInput.disabled = disabled;
   renderVoiceInputControl();
@@ -3494,11 +3511,7 @@ function reportAttachmentErrors(errors, conversation = currentComposerConversati
 
 async function addFiles(fileList) {
   const conversation = currentComposerConversation();
-  if (
-    conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy
-  ) {
+  if (attachmentInputBlocked(conversation)) {
     return;
   }
   const files = Array.from(fileList ?? []);
@@ -3875,11 +3888,17 @@ function createSessionRow(session, { archived = false, nested = false, depth = 0
 }
 
 function renderConversationControls() {
-  if (selectionQuestion && selectionQuestion.conversation !== currentComposerConversation()) {
+  const conversation = currentComposerConversation();
+  const archived = conversationIsArchived(conversation);
+  if (selectionQuestion && (archived || selectionQuestion.conversation !== conversation)) {
     closeSelectionQuestion();
   }
-  renderConfigurationControls();
-  renderPromptControls();
+  elements.askSelection.hidden = archived;
+  if (archived && voiceInputState.session?.input === elements.input) {
+    void stopVoiceInput(voiceInputState.session, { discardResults: true });
+  }
+  updateAttachmentControls();
+  renderPromptControls(conversation);
   syncChangesPanelSession();
   renderComposerStartingState();
 }
@@ -3896,6 +3915,10 @@ function syncChangesPanelSession() {
 }
 
 function insertIntoComposer(text) {
+  if (conversationIsArchived(currentComposerConversation())) {
+    showSelectionNotice(restoreBeforeSendingMessage);
+    return;
+  }
   if (elements.input.disabled) {
     setStatus("The message box is busy; try again in a moment");
     return;
@@ -5859,6 +5882,11 @@ function addComposerSelection(reference, conversation = currentComposerConversat
 }
 
 function showSelectionQuestion({ range, reference }, beforeAttach) {
+  const conversation = currentComposerConversation();
+  if (conversationIsArchived(conversation)) {
+    showSelectionNotice(restoreBeforeSendingMessage);
+    return;
+  }
   if (selectionQuestion) {
     closeSelectionQuestion();
   }
@@ -5866,7 +5894,7 @@ function showSelectionQuestion({ range, reference }, beforeAttach) {
     range: range.cloneRange(),
     reference,
     beforeAttach,
-    conversation: currentComposerConversation()
+    conversation
   };
   elements.selectionQuestionInput.value = "";
   elements.selectionQuestionSourceStatus.hidden = true;
@@ -7565,15 +7593,8 @@ function setBusy(value, conversation = activeConversation()) {
     scheduleRecoveredPromptPolling(conversation);
   }
   renderSessionList();
-  if (isActiveConversation(conversation)) {
-    renderConnectionStatus();
-    elements.input.disabled = conversation.loading;
-    updateAttachmentControls();
-    renderConversationControls();
-  } else {
-    renderConnectionStatus();
-    renderConversationControls();
-  }
+  renderConnectionStatus();
+  renderConversationControls();
 }
 
 function stopRecoveredPromptPolling(conversation = activeConversation()) {
@@ -7716,8 +7737,6 @@ function setLoading(value, conversation = activeConversation()) {
   renderSessionList();
   if (isActiveConversation(conversation)) {
     renderConnectionStatus();
-    elements.input.disabled = value;
-    updateAttachmentControls();
     renderConversationControls();
     if (!value) {
       pendingMessageUpdates.delete(conversation);
@@ -7733,7 +7752,6 @@ function setConfigurationBusy(value, conversation = activeConversation()) {
   conversation.configurationBusy = value;
   renderSessionList();
   if (isActiveConversation(conversation)) {
-    updateAttachmentControls();
     renderConversationControls();
   }
 }
@@ -9029,6 +9047,9 @@ function applySessionArchive(sessionId, archivedAt) {
     session.archivedAt = archivedAt;
   }
   renderSessionList();
+  if (sessionId === state.activeSessionId) {
+    renderConversationControls();
+  }
 }
 
 async function deleteConversation(sessionId) {
@@ -9334,8 +9355,6 @@ function activateConversation(sessionId) {
   renderUsage(conversation);
   renderMessages(conversation);
   setStatus(conversation.status ?? "Ready", conversation);
-  elements.input.disabled = conversation.loading;
-  updateAttachmentControls();
   if (promptIsActive(conversation)) {
     scheduleRecoveredPromptPolling(conversation);
   }
@@ -9356,8 +9375,6 @@ function activateComposerConversation(conversation = state.composer) {
   renderUsage(conversation);
   renderMessages(conversation);
   setStatus(conversation.status ?? "Ready", conversation);
-  elements.input.disabled = conversation.loading;
-  updateAttachmentControls();
   renderConnectionStatus();
 }
 
@@ -9581,6 +9598,8 @@ function upsertSession(session) {
   ) ?? null;
   state.sessions = [
     {
+      // Load and other partial session responses omit archive metadata.
+      archivedAt: previousSession?.archivedAt,
       ...session,
       lastActivityAt,
       ...(promptState ? {
@@ -10387,7 +10406,7 @@ async function drainPromptQueue(conversation = activeConversation()) {
           break;
         }
       } catch (error) {
-        if (queuedPrompt.pendingSend && ["server-restarted", creditLimitStopReason, "session_paused"].includes(error.code)) {
+        if (queuedPrompt.pendingSend && ["server-restarted", creditLimitStopReason, "session_paused", "session_archived"].includes(error.code)) {
           // These rejections did not send this message to Copilot.
           retainPendingSendForReview(queuedPrompt.pendingSend, conversation);
         } else if (queuedPrompt.pendingSend && error.status) {
@@ -10474,6 +10493,10 @@ function samePendingSubmission(left, right) {
 
 async function submitPrompt() {
   let conversation = currentComposerConversation();
+  if (conversationIsArchived(conversation)) {
+    setStatus(restoreBeforeSendingMessage, conversation);
+    return;
+  }
   persistComposerDraft();
   if (conversationIsPaused(conversation) || conversation.pauseRequest) {
     setStatus("Resume the conversation before sending another prompt", conversation);
@@ -10596,7 +10619,7 @@ async function submitPrompt() {
     }
     if (conversation.newerHistoryHidden) {
       const loaded = await loadConversation(conversation.sessionId, undefined, true, true);
-      if (!loaded || currentComposerConversation() !== conversation) {
+      if (!loaded || currentComposerConversation() !== conversation || conversationIsArchived(conversation)) {
         if (pendingSend) {
           forgetPendingSend(pendingSend.id, submissionConversation);
         }
@@ -11607,12 +11630,7 @@ elements.input.addEventListener("input", () => {
 elements.input.addEventListener("paste", handlePaste);
 elements.composer.addEventListener("dragenter", (event) => {
   const conversation = currentComposerConversation();
-  if (
-    !hasFileTransfer(event.dataTransfer) ||
-    conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy
-  ) {
+  if (!hasFileTransfer(event.dataTransfer) || attachmentInputBlocked(conversation)) {
     return;
   }
   event.preventDefault();
@@ -11622,16 +11640,16 @@ elements.composer.addEventListener("dragenter", (event) => {
 });
 elements.composer.addEventListener("dragover", (event) => {
   const conversation = currentComposerConversation();
-  if (
-    !hasFileTransfer(event.dataTransfer) ||
-    conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy
-  ) {
+  if (!hasFileTransfer(event.dataTransfer)) {
     return;
   }
-  event.preventDefault();
-  event.dataTransfer.dropEffect = "copy";
+  if (conversationIsArchived(conversation)) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "none";
+  } else if (!attachmentInputBlocked(conversation)) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }
 });
 elements.composer.addEventListener("dragleave", (event) => {
   if (!elements.composer.classList.contains("drop-target")) {
@@ -11646,16 +11664,15 @@ elements.composer.addEventListener("drop", (event) => {
   const conversation = currentComposerConversation();
   const files = filesFromTransfer(event.dataTransfer);
   clearDropTarget();
-  if (
-    files.length === 0 ||
-    conversation.loading ||
-    conversation.configurationBusy ||
-    conversation.attachmentBusy
-  ) {
+  if (files.length === 0) {
     return;
   }
-  event.preventDefault();
-  void addFiles(files);
+  if (conversationIsArchived(conversation)) {
+    event.preventDefault();
+  } else if (!attachmentInputBlocked(conversation)) {
+    event.preventDefault();
+    void addFiles(files);
+  }
 });
 elements.composer.addEventListener("submit", (event) => {
   void sendPrompt(event);

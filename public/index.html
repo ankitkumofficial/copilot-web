@@ -180,6 +180,9 @@
         </form>
 
         <form id="composer" class="composer">
+          <p id="composer-archive-notice" class="composer-archive-notice" role="status" hidden>
+            This conversation is archived. Restore it from the sidebar to send messages.
+          </p>
           <div id="pending-send-reviews" class="pending-send-reviews" aria-label="Messages awaiting review" hidden></div>
           <div
             id="selection-list"
@@ -589,7 +592,7 @@
     <dialog id="archive-dialog" class="delete-dialog">
       <form id="archive-form" method="dialog">
         <h2 id="archive-title">Archive conversation?</h2>
-        <p id="archive-description">It moves to Archived at the bottom of the conversation list. You can restore it at any time.</p>
+        <p id="archive-description">It moves to Archived at the bottom of the conversation list. Restore it to send messages again.</p>
         <div class="delete-dialog-actions">
           <button id="archive-cancel" class="secondary-button" value="cancel" type="submit">Cancel</button>
           <button id="archive-confirm" class="send-button" value="confirm" type="submit">Archive</button>

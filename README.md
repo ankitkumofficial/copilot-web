@@ -31,10 +31,12 @@ remote service.
 - Rename conversations from the browser with titles up to 100 characters;
   custom titles are stored locally and survive browser and server restarts.
 - Archive conversations after confirmation. Archived conversations move to a
-  collapsed **Archived** section at the bottom of the list, where they can be
-  renamed, restored, or deleted. Archiving is local to Copilot Web and does not
-  change the Copilot CLI session; it is refused while a conversation is working
-  or has queued prompts.
+  collapsed **Archived** section at the bottom of the list and stay there after
+  refresh. You can read, rename, restore, or delete them. The composer hides
+  model settings and usage dropdowns until you restore the conversation.
+  Restore it before sending messages or resuming paused work. Archiving is local
+  to Copilot Web and does not change the Copilot CLI session; it is refused while
+  a conversation is working or has queued prompts.
 - Ask in a separate conversation: on a completed Copilot reply, choose the
   branch icon beside the copy icon. The branch keeps history through that reply,
   never later replies, even while Copilot works in the source conversation. A

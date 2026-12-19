@@ -2162,12 +2162,18 @@ test("archives and restores conversations through the API and persists the archi
   assert.ok(isRecord(repeated));
   assert.equal(repeated.archivedAt, archived.archivedAt);
 
+  const blocked = await server.post("messages", { text: "Do not send while archived" });
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json() as JsonObject).code, "session_archived");
+  assert.ok(!(await server.requests()).some((request) => request.method === "session/prompt"));
+
   const restoreResponse = await server.post("restore", {});
   assert.equal(restoreResponse.status, 200);
   assert.deepEqual(await restoreResponse.json(), { sessionId: server.sessionId, archivedAt: null });
   assert.deepEqual(await server.metadata("session-archive.json"), {});
   assert.equal((await listedSession()).archivedAt, undefined);
   assert.equal((await server.post("restore", {})).status, 200);
+  assert.equal((await server.post("messages", { text: "Continue after restoring" })).status, 200);
 });
 
 test("refuses to archive a conversation while it processes a prompt", async (t) => {
@@ -2206,6 +2212,7 @@ test("persists a paused turn across server restart and requires an explicit resu
   assert.deepEqual(await (await working).json(), { stopReason: "paused" });
   const paused: unknown = await server.metadata("session-pauses.json");
   assert.ok(isRecord(paused) && typeof paused[sessionId] === "string");
+  assert.equal((await server.post("archive", {})).status, 200);
   await server.pausePromptCompletion(false);
   await server.stop();
 
@@ -2213,6 +2220,10 @@ test("persists a paused turn across server restart and requires an explicit resu
   const reopened = await status(restarted);
   assert.equal(reopened.paused, true);
   assert.equal(reopened.busy, false);
+  const archivedResume = await restarted.post("resume", {}, sessionId);
+  assert.equal(archivedResume.status, 409);
+  assert.equal((await archivedResume.json() as JsonObject).code, "session_archived");
+  assert.equal((await restarted.post("restore", {}, sessionId)).status, 200);
   const blocked = await restarted.post("messages", { text: "Do not run while paused" }, sessionId);
   assert.equal(blocked.status, 409);
   assert.equal((await blocked.json() as JsonObject).code, "session_paused");
@@ -4776,24 +4787,34 @@ test("explains that cpw must be installed when the sidebar restart control is us
   assert.equal(await evaluate(`document.querySelector("#server-dialog").open`), false);
 });
 
-test("archives conversations behind a confirmation and restores them from the collapsed Archived section", {
+test("keeps conversations archived and read-only after refresh until restored", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 30_000
 }, async (t) => {
-  const server = await startTestServer(t, { existingSession: true });
-  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  const originalRow = `document.querySelector('.session-item[data-session-id="session-1"]').closest(".session-item-row")`;
-  await waitFor(`Boolean(document.querySelector('.session-item[data-session-id="session-1"]'))`);
-  // Archiving is refused while the conversation is still loading, so wait for the transcript to settle first.
-  await waitFor(`document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
+  const historyText = "Existing reply in the conversation";
+  const server = await startTestServer(t, { existingSession: true, historyText });
+  const { evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
+  const sessionButton = `document.querySelector('.session-item[data-session-id="session-1"]')`;
+  const originalRow = `${sessionButton}.closest(".session-item-row")`;
+  const transcript = `document.querySelector("#messages").textContent`;
+  const historyLoaded = `${transcript}.includes(${JSON.stringify(historyText)})`;
+  const input = `document.querySelector("#prompt-input")`;
+  const send = `document.querySelector("#send-prompt")`;
+  const settingsVisible = `document.querySelector(".composer-settings").getClientRects().length > 0`;
+  await waitFor(`Boolean(${sessionButton})`);
+  await evaluate(`${sessionButton}.click()`);
+  await waitFor(`${historyLoaded} && !${send}.disabled`);
 
   await evaluate(`${originalRow}.querySelector(".session-archive").click()`);
   await waitFor(`document.querySelector("#archive-dialog").open`);
   assert.equal(await evaluate(
     `getComputedStyle(document.querySelector("#archive-confirm")).backgroundColor !== "rgba(0, 0, 0, 0)"`
   ), true);
-  await evaluate(`document.querySelector("#archive-dialog").close("cancel")`);
-  await waitFor(`!document.querySelector("#archive-dialog").open`);
+  await evaluate(`new Promise((resolve) => {
+    const dialog = document.querySelector("#archive-dialog");
+    dialog.addEventListener("close", () => resolve(true), { once: true });
+    dialog.close("cancel");
+  })`);
   assert.equal(await evaluate(`document.querySelector(".session-archive-section") === null`), true);
   assert.equal(await server.metadata("session-archive.json").catch(() => undefined), undefined);
   // Archiving is refused while the row reports work, so wait until it clears before confirming.
@@ -4805,18 +4826,38 @@ test("archives conversations behind a confirmation and restores them from the co
   await waitFor(`Boolean(document.querySelector(".session-archive-toggle"))`);
   const archive = await server.metadata("session-archive.json");
   assert.ok(isRecord(archive) && typeof archive["session-1"] === "string");
-  assert.equal(await evaluate(`document.querySelector('.session-item[data-session-id="session-1"]') === null`), true);
+  assert.equal(await evaluate(`${sessionButton} === null`), true);
   assert.equal(await evaluate(`document.querySelector(".session-archive-toggle").getAttribute("aria-expanded")`), "false");
   assert.equal(await evaluate(`document.querySelector("#session-archive-list").hidden`), true);
   assert.equal(await evaluate(`document.querySelector(".session-archive-count").textContent`), "1");
 
+  const readOnly = `${input}.disabled && ${send}.disabled &&
+    document.querySelector("#attach-files").disabled && document.querySelector("#reconnect-tools").disabled &&
+    !document.querySelector("#composer-archive-notice").hidden && !(${settingsVisible})`;
+  assert.equal(await evaluate(readOnly), true);
+  await reload();
+  await waitFor(`${historyLoaded} && document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
+  assert.equal(await evaluate(`${sessionButton} === null`), true);
+  assert.equal(await evaluate(readOnly), true);
+
   await evaluate(`document.querySelector(".session-archive-toggle").click()`);
-  await waitFor(`Boolean(document.querySelector('#session-archive-list .session-item[data-session-id="session-1"]'))`);
+  await waitFor(`${sessionButton}?.classList.contains("active") === true`);
   assert.equal(await evaluate(`document.querySelector("#session-archive-list").hidden`), false);
   assert.equal(await evaluate(`document.activeElement.classList.contains("session-archive-toggle")`), true);
+
+  await evaluate(`(() => {
+    ${input}.value = "Continue the conversation";
+    document.querySelector("#composer").requestSubmit();
+  })()`);
+  assert.equal(await evaluate(`${transcript}.includes("Continue the conversation")`), false);
+  assert.ok(!(await server.requests()).some((request) => request.method === "session/prompt"));
+
   await evaluate(`document.querySelector("#session-archive-list .session-restore").click()`);
   await waitFor(`!document.querySelector(".session-archive-section")`);
-  await waitFor(`Boolean(document.querySelector('.session-item[data-session-id="session-1"]'))`);
+  await waitFor(`${sessionButton}?.classList.contains("active") === true && !${input}.disabled &&
+    !${send}.disabled && ${settingsVisible}`);
+  await evaluate(`${send}.click()`);
+  await server.waitForPrompt("Continue the conversation");
   assert.equal(await evaluate(`window.testBrowserErrors.length`), 0);
 });
 
