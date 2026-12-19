@@ -19,6 +19,9 @@ const selectionMessageMetadataStorageKey = "copilot-web-selection-messages";
 const screenWakeLockStorageKey = "copilot-web-keep-awake";
 const cloudSpeechStorageKey = "copilot-web-cloud-speech";
 const messageSelectionHighlightName = "copilot-web-source-selection";
+const selectionQuestionHighlightName = "copilot-web-selection-question";
+const selectionPromptHeading = "Selected passages from the conversation:\n";
+const selectionQuestionPrefix = "Question: ";
 const maximumSelectionMessageMetadataEntries = 500;
 const selectionNoticeDurationMs = 4000;
 const contextPreferences = ["default", "long_context"];
@@ -170,7 +173,9 @@ function renderPendingSendReviews(entries) {
     const row = document.createElement("div");
     row.className = "pending-send-review";
     const text = document.createElement("span");
-    const preview = pending.displayText.trim() || pending.attachments.map((attachment) => attachment.name).join(", ");
+    const preview = pending.displayText.trim() ||
+      pending.selections.find((selection) => selection.question)?.question ||
+      pending.attachments.map((attachment) => attachment.name).join(", ");
     text.textContent = `Delivery unconfirmed. Review history before resending: ${preview.slice(0, 160)}`;
     row.append(text);
     const restore = document.createElement("button");
@@ -321,6 +326,9 @@ function copySelectionReference(selection) {
 }
 
 function isStoredSelectionReference(value) {
+  if (value?.question !== undefined && typeof value.question !== "string") {
+    return false;
+  }
   if (value?.kind === "diff") {
     return isStoredDiffSelectionReference(value);
   }
@@ -523,12 +531,12 @@ function pruneSelectionMessageMetadata(listedSessionIds, requestStartedAt) {
 }
 
 function parseSelectionPrompt(text) {
-  const marker = "\n\nSelected passages from the conversation:\n";
+  const marker = `\n\n${selectionPromptHeading}`;
   const markerIndex = text.lastIndexOf(marker);
-  if (markerIndex < 0) {
+  if (markerIndex < 0 && !text.startsWith(selectionPromptHeading)) {
     return null;
   }
-  const selectionText = text.slice(markerIndex + marker.length);
+  const selectionText = text.slice(markerIndex < 0 ? selectionPromptHeading.length : markerIndex + marker.length);
   const headers = Array.from(
     selectionText.matchAll(/(?:^|\n\n)Selection (\d+):\n/g)
   );
@@ -542,18 +550,28 @@ function parseSelectionPrompt(text) {
     const contentStart = header.index + header[0].length;
     const contentEnd = nextHeader?.index ?? selectionText.length;
     const lines = selectionText.slice(contentStart, contentEnd).split("\n");
-    if (!lines.every((line) => line.startsWith("> "))) {
+    const questionLines = [];
+    let excerptStart = 0;
+    if (lines[0]?.startsWith(selectionQuestionPrefix)) {
+      questionLines.push(lines[excerptStart++].slice(selectionQuestionPrefix.length));
+      while (lines[excerptStart]?.startsWith("  ")) {
+        questionLines.push(lines[excerptStart++].slice(2));
+      }
+    }
+    const question = questionLines.join("\n");
+    const excerpt = lines.slice(excerptStart);
+    if (!excerpt.every((line) => line.startsWith("> "))) {
       return null;
     }
-    const selectedText = lines.map((line) => line.slice(2)).join("\n").trim();
+    const selectedText = excerpt.map((line) => line.slice(2)).join("\n").trim();
     const number = Number(header[1]);
     if (!selectedText || !Number.isInteger(number) || number < 1) {
       return null;
     }
-    selections.push({ number, text: selectedText });
+    selections.push({ number, text: selectedText, ...(question ? { question } : {}) });
   }
   return {
-    displayText: text.slice(0, markerIndex),
+    displayText: markerIndex < 0 ? "" : text.slice(0, markerIndex),
     selections
   };
 }
@@ -601,12 +619,13 @@ function restoreSelectionMessageMetadata(message, conversation) {
     (message.nativeMessageId && entry.messageId === message.nativeMessageId) ||
     (message.clientPromptId && entry.clientPromptId === message.clientPromptId)
   ));
-  const entries = identified ? [identified]
-    : storedEntries.filter((entry) => (
-      entry.promptText === promptText ||
-      entry.displayText === promptText ||
-      (recoveredPrompt && entry.displayText === recoveredPrompt.displayText)
+  let entries = identified ? [identified] : storedEntries.filter((entry) => entry.promptText === promptText);
+  if (entries.length === 0 && !recoveredPrompt) {
+    entries = storedEntries.filter((entry) => (
+      entry.displayText === promptText &&
+      entry.selections.every((selection) => !selection.question)
     ));
+  }
   const sessionCounts = selectionMessageRestorationCounts.get(conversation.sessionId) ?? new Map();
   const matchingIndex = identified
     ? 0
@@ -639,8 +658,7 @@ function restoreSelectionMessageMetadata(message, conversation) {
     );
     return {
       id: `selection-${selection.number}`,
-      number: selection.number,
-      text: selection.text,
+      ...selection,
       sessionId: conversation.sessionId,
       messageIndex: Math.max(0, sourceIndex),
       ...(sourceIndex >= 0 && conversation.messages[sourceIndex].nativeMessageId
@@ -804,6 +822,7 @@ let serverPromptRevision = 0;
 let serverPromptRequestId = 0;
 let lastSessionListRequestId = 0;
 let pendingMessageSelection = null;
+let selectionQuestion = null;
 let pointerSelectionInProgress = false;
 let keyboardSelectionInProgress = false;
 let messageSelectionHighlightTimer = null;
@@ -866,6 +885,14 @@ const elements = {
   scrollToBottom: document.querySelector("#scroll-to-bottom"),
   selectionActions: document.querySelector("#selection-actions"),
   askSelection: document.querySelector("#ask-selection"),
+  selectionQuestion: document.querySelector("#selection-question"),
+  selectionQuestionInput: document.querySelector("#selection-question-input"),
+  selectionQuestionHint: document.querySelector("#selection-question-hint"),
+  selectionQuestionSendModifier: document.querySelector("#selection-question-send-modifier"),
+  selectionQuestionMic: document.querySelector("#selection-question-mic"),
+  selectionQuestionSourceStatus: document.querySelector("#selection-question-source-status"),
+  selectionQuestionVoiceStatus: document.querySelector("#selection-question-voice-status"),
+  addSelectionQuestion: document.querySelector("#add-selection-question"),
   askBranchSelection: document.querySelector("#ask-branch-selection"),
   speakSelectionButtons: Array.from(document.querySelectorAll("#selection-actions .speak-selection")),
   selectionList: document.querySelector("#selection-list"),
@@ -961,6 +988,7 @@ const voiceInputState = {
     ? "Speech recognition is not supported by this browser."
     : "Voice input requires HTTPS or localhost.",
   session: null,
+  owner: null,
   notice: null
 };
 let pendingVoiceSubmit = null;
@@ -2480,35 +2508,40 @@ function setStatus(message, conversation = activeConversation() ?? state.compose
 }
 
 function renderVoiceInputControl() {
-  const session = voiceInputState.session;
+  const ready = !currentComposerConversation().loading;
+  renderDictationControl(elements.voiceInput, elements.voiceInputStatus, elements.input, ready);
+  renderDictationControl(
+    elements.selectionQuestionMic,
+    elements.selectionQuestionVoiceStatus,
+    selectionQuestion,
+    ready && Boolean(selectionQuestion)
+  );
+}
+
+function renderDictationControl(button, status, owner, ready) {
+  const ownsVoiceInput = owner !== null && voiceInputState.owner === owner;
+  const session = ownsVoiceInput ? voiceInputState.session : null;
   const active = Boolean(session);
-  const conversation = currentComposerConversation();
+  const notice = ownsVoiceInput ? voiceInputState.notice : null;
   const iconName = active ? "stop" : "microphone";
-  if (elements.voiceInput.dataset.icon !== iconName) {
-    elements.voiceInput.innerHTML = iconName === "stop"
+  if (button.dataset.icon !== iconName) {
+    button.innerHTML = iconName === "stop"
       ? '<svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"></path></svg>'
       : '<svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3m-4 0h8"></path></svg>';
-    elements.voiceInput.dataset.icon = iconName;
+    button.dataset.icon = iconName;
   }
 
   const label = active
     ? session.status === "starting" ? "Cancel voice input" : "Stop voice input"
     : voiceInputState.supported ? "Start voice input" : "Voice input unavailable";
-  elements.voiceInput.disabled = !voiceInputState.supported || (
-    !active && conversation.loading
-  );
-  elements.voiceInput.title = active ? label : (
-    voiceInputState.supported ? label : voiceInputState.unavailableReason
-  );
-  elements.voiceInput.setAttribute("aria-label", label);
-  elements.voiceInput.setAttribute("aria-pressed", String(active));
-  elements.voiceInput.dataset.state = session?.status ??
-    (voiceInputState.notice?.type === "error" ? "error" : "idle");
-
-  const notice = voiceInputState.notice;
-  elements.voiceInputStatus.textContent = notice?.message ?? "";
-  elements.voiceInputStatus.hidden = !notice;
-  elements.voiceInputStatus.dataset.state = notice?.type ?? "";
+  button.disabled = !voiceInputState.supported || (!active && (!ready || Boolean(voiceInputState.session)));
+  button.title = !voiceInputState.supported ? voiceInputState.unavailableReason : label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(active));
+  button.dataset.state = session?.status ?? (notice?.type === "error" ? "error" : "idle");
+  status.textContent = notice?.message ?? "";
+  status.hidden = !notice;
+  status.dataset.state = notice?.type ?? "";
 }
 
 function appendSpeechSegment(current, segment) {
@@ -2600,6 +2633,17 @@ function updateVoiceInputRangeAfterEdit(session, nextValue) {
   return true;
 }
 
+function trackVoiceInputEdit(input) {
+  const session = voiceInputState.session;
+  if (session?.input === input && session.conversation === currentComposerConversation() &&
+      !updateVoiceInputRangeAfterEdit(session, input.value)) {
+    void stopVoiceInput(session, {
+      discardResults: true,
+      notice: "Voice input stopped because the dictated text was edited."
+    });
+  }
+}
+
 function voiceDraftFor(conversation) {
   return currentComposerConversation() === conversation
     ? elements.input.value
@@ -2620,7 +2664,8 @@ function updateVoiceTranscript(session, results) {
   if (voiceInputState.session !== session || !session.acceptResults) {
     return;
   }
-  const currentValue = voiceDraftFor(session.conversation);
+  const inComposer = session.input === elements.input;
+  const currentValue = inComposer ? voiceDraftFor(session.conversation) : session.input.value;
   if (currentValue.slice(session.start, session.end) !== session.renderedText) {
     void stopVoiceInput(session, {
       discardResults: true,
@@ -2643,7 +2688,13 @@ function updateVoiceTranscript(session, results) {
   session.end = session.start + replacement.length;
   session.renderedText = replacement;
   session.lastDraftValue = nextValue;
-  updateVoiceDraft(session.conversation, nextValue, session.end);
+  if (inComposer) {
+    updateVoiceDraft(session.conversation, nextValue, session.end);
+  } else {
+    session.input.value = nextValue;
+    session.input.setSelectionRange(session.end, session.end);
+    resizeSelectionQuestion();
+  }
 }
 
 function voiceStartErrorMessage(error) {
@@ -2743,15 +2794,26 @@ function stopVoiceInput(session = voiceInputState.session, {
   return session.endedPromise;
 }
 
-function startVoiceInput() {
+function toggleVoiceInput(input) {
+  const session = voiceInputState.session;
+  if (session?.input === input) {
+    void stopVoiceInput(session);
+  } else {
+    startVoiceInput(input);
+  }
+}
+
+function startVoiceInput(input) {
   if (!voiceInputState.supported || voiceInputState.session) {
     return;
   }
   const conversation = currentComposerConversation();
-  if (conversation.loading) {
+  const owner = input === elements.input ? input : selectionQuestion;
+  if (!owner || conversation.loading) {
     return;
   }
   stopSelectionSpeech();
+  voiceInputState.owner = owner;
 
   let recognition;
   try {
@@ -2762,15 +2824,16 @@ function startVoiceInput() {
     return;
   }
 
-  const draft = elements.input.value;
-  const start = elements.input.selectionStart ?? draft.length;
-  const end = elements.input.selectionEnd ?? start;
+  const draft = input.value;
+  const start = input.selectionStart ?? draft.length;
+  const end = input.selectionEnd ?? start;
   let resolveEnded;
   const endedPromise = new Promise((resolve) => {
     resolveEnded = resolve;
   });
   const session = {
     recognition,
+    input,
     conversation,
     start,
     end,
@@ -3313,6 +3376,21 @@ function renderAttachmentList() {
   updateAttachmentControls();
 }
 
+function renderSelectionPassage(selection) {
+  const passage = document.createDocumentFragment();
+  if (selection.question) {
+    const question = document.createElement("span");
+    question.className = "selection-card-question";
+    question.textContent = selection.question;
+    passage.append(question);
+  }
+  const text = document.createElement("span");
+  text.className = "selection-card-text";
+  text.textContent = selection.text;
+  passage.append(text);
+  return passage;
+}
+
 function renderSelectionList() {
   const conversation = currentComposerConversation();
   elements.selectionList.replaceChildren();
@@ -3329,17 +3407,13 @@ function renderSelectionList() {
       jumpToSelection(selection);
     });
 
-    const text = document.createElement("span");
-    text.className = "selection-card-text";
-    text.textContent = selection.text;
-
     const label = document.createElement("span");
     label.className = "selection-card-label";
     label.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-5 4v-4a2 2 0 0 1-3-2V6a2 2 0 0 1 2-2Z"></path><path d="M9 8h6m-6 3h4"></path></svg>';
     const number = document.createElement("span");
     number.textContent = `Selection ${selection.number}`;
     label.append(number);
-    open.append(text, label);
+    open.append(renderSelectionPassage(selection), label);
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -3365,8 +3439,9 @@ function renderPromptPlaceholder(conversation) {
   const hint = selected && Object.hasOwn(conversation.agentHints, selected.value)
     ? conversation.agentHints[selected.value]
     : undefined;
-  const placeholder = conversation.selections.length > 0
+  const placeholder = conversation.selections.some((selection) => !selection.question)
     ? "Ask Copilot about these selections..."
+    : conversation.selections.length > 0 ? "Add a message (optional)..."
     : typeof hint === "string" ? hint : "Message Copilot...";
   if (elements.input.placeholder !== placeholder) {
     elements.input.placeholder = placeholder;
@@ -3800,6 +3875,9 @@ function createSessionRow(session, { archived = false, nested = false, depth = 0
 }
 
 function renderConversationControls() {
+  if (selectionQuestion && selectionQuestion.conversation !== currentComposerConversation()) {
+    closeSelectionQuestion();
+  }
   renderConfigurationControls();
   renderPromptControls();
   syncChangesPanelSession();
@@ -3880,7 +3958,11 @@ const renameSessionIconMarkup = `
 `;
 
 function messageClipboardText(message) {
-  const text = typeof message.text === "string" ? message.text : "";
+  const pairs = message.selections?.filter((selection) => selection.question) ?? [];
+  const text = [
+    message.text,
+    ...pairs.map((selection) => `${selection.question}\n${quoteSelectionText(selection.text)}`)
+  ].filter(Boolean).join("\n\n");
   const attachmentNames = Array.isArray(message.attachments)
     ? message.attachments
       .filter((attachment) => attachment && typeof attachment.name === "string")
@@ -4136,7 +4218,7 @@ function selectionBranchAnchor(conversation, reference) {
 
 async function askSelectionInSeparateConversation() {
   const conversation = activeConversation();
-  const reference = pendingMessageSelection;
+  const reference = pendingMessageSelection?.reference;
   if (!conversation || reference?.sessionId !== conversation.sessionId || elements.askBranchSelection.disabled) {
     return;
   }
@@ -4718,7 +4800,9 @@ function renderMessageBody(body, message) {
       } else {
         text.textContent = message.text;
       }
-      body.append(text);
+      if (text.hasChildNodes()) {
+        body.append(text);
+      }
     }
     renderMessageAttachments(body, message.attachments);
   }
@@ -5733,11 +5817,15 @@ function updateAskSelection() {
     return;
   }
 
-  pendingMessageSelection = selected.reference;
+  pendingMessageSelection = selected;
   elements.askBranchSelection.hidden = !state.branchingAvailable || !selected.reference.sessionId;
-  elements.selectionActions.hidden = false;
-  elements.selectionActions.style.visibility = "hidden";
-  const actionBounds = elements.selectionActions.getBoundingClientRect();
+  placeSelectionControl(elements.selectionActions, selectionBounds);
+}
+
+function placeSelectionControl(control, selectionBounds) {
+  control.hidden = false;
+  control.style.visibility = "hidden";
+  const actionBounds = control.getBoundingClientRect();
   const edge = 8;
   const gap = 9;
   const maxLeft = Math.max(edge, window.innerWidth - actionBounds.width - edge);
@@ -5751,9 +5839,9 @@ function updateAskSelection() {
   }
   const maxTop = Math.max(edge, window.innerHeight - actionBounds.height - edge);
   top = Math.min(Math.max(top, edge), maxTop);
-  elements.selectionActions.style.left = `${Math.round(left)}px`;
-  elements.selectionActions.style.top = `${Math.round(top)}px`;
-  elements.selectionActions.style.visibility = "";
+  control.style.left = `${Math.round(left)}px`;
+  control.style.top = `${Math.round(top)}px`;
+  control.style.visibility = "";
 }
 
 function addComposerSelection(reference, conversation = currentComposerConversation()) {
@@ -5766,18 +5854,112 @@ function addComposerSelection(reference, conversation = currentComposerConversat
   });
   if (conversation === currentComposerConversation()) {
     renderSelectionList();
-    elements.input.focus();
+    elements.input.focus({ preventScroll: true });
   }
 }
 
-function attachSelectedText() {
-  if (!pendingMessageSelection) {
+function showSelectionQuestion({ range, reference }, beforeAttach) {
+  if (selectionQuestion) {
+    closeSelectionQuestion();
+  }
+  selectionQuestion = {
+    range: range.cloneRange(),
+    reference,
+    beforeAttach,
+    conversation: currentComposerConversation()
+  };
+  elements.selectionQuestionInput.value = "";
+  elements.selectionQuestionSourceStatus.hidden = true;
+  elements.selectionQuestion.hidden = false;
+  resizeSelectionQuestion();
+  renderVoiceInputControl();
+  window.getSelection()?.removeAllRanges();
+  elements.selectionQuestionInput.focus({ preventScroll: true });
+}
+
+function resizeSelectionQuestion() {
+  if (!selectionQuestion) {
     return;
   }
-  const reference = pendingMessageSelection;
-  hideAskSelection();
-  window.getSelection()?.removeAllRanges();
-  addComposerSelection(reference);
+  const { selectionQuestion: popup, selectionQuestionInput: input } = elements;
+  const scrollTop = input.scrollTop;
+  popup.removeAttribute("data-expanded");
+  input.style.height = "0px";
+  popup.toggleAttribute("data-expanded", input.scrollHeight > input.clientHeight);
+  input.style.height = `${input.scrollHeight}px`;
+  input.scrollTop = scrollTop;
+  updateSelectionQuestion();
+}
+
+function updateSelectionQuestion() {
+  if (!selectionQuestion) {
+    return;
+  }
+  let { range } = selectionQuestion;
+  if (range?.collapsed && selectionQuestion.reference.kind !== "diff") {
+    range = locateSelectionReference(selectionQuestion.reference, { exactOnly: true })?.range;
+  }
+  if (!range || range.collapsed) {
+    window.CSS?.highlights?.delete(selectionQuestionHighlightName);
+    return;
+  }
+  selectionQuestion.range = range;
+  if (typeof window.Highlight === "function" && window.CSS?.highlights) {
+    window.CSS.highlights.set(selectionQuestionHighlightName, new window.Highlight(range));
+  }
+  placeSelectionControl(elements.selectionQuestion, range.getBoundingClientRect());
+  elements.selectionQuestion.dataset.hintBelow = String(
+    elements.addSelectionQuestion.getBoundingClientRect().top < elements.selectionQuestionHint.offsetHeight
+  );
+}
+
+function restoreDiffSelectionQuestion() {
+  if (selectionQuestion?.reference.kind !== "diff") {
+    return;
+  }
+  selectionQuestion.range = changesPanel.findSelectionRange(selectionQuestion.reference);
+  elements.selectionQuestionSourceStatus.hidden = Boolean(selectionQuestion.range);
+  updateSelectionQuestion();
+}
+
+function closeSelectionQuestion() {
+  const draft = selectionQuestion;
+  selectionQuestion = null;
+  elements.selectionQuestion.hidden = true;
+  window.CSS?.highlights?.delete(selectionQuestionHighlightName);
+  if (voiceInputState.owner === draft) {
+    voiceInputState.owner = null;
+    void stopVoiceInput(voiceInputState.session, { discardResults: true });
+  }
+}
+
+async function commitSelectionQuestion(send) {
+  const draft = selectionQuestion;
+  if (!draft || draft.committing) {
+    return;
+  }
+  draft.committing = true;
+  if (voiceInputState.owner === draft && voiceInputState.session) {
+    await stopVoiceInput();
+  }
+  if (selectionQuestion !== draft) {
+    return;
+  }
+  const { reference, beforeAttach, conversation } = draft;
+  const question = elements.selectionQuestionInput.value.trim();
+  closeSelectionQuestion();
+  if (conversation !== currentComposerConversation()) {
+    return;
+  }
+  beforeAttach?.();
+  addComposerSelection(question ? { ...reference, question } : reference, conversation);
+  if (send) {
+    if (elements.send.disabled) {
+      showSelectionNotice("Selection attached. Send it when the composer is ready.");
+    } else {
+      elements.composer.requestSubmit();
+    }
+  }
 }
 
 function selectionNodeAtPath(root, path) {
@@ -6065,7 +6247,7 @@ function speakSelectedText(languageKey) {
     stopSelectionSpeech();
     return;
   }
-  const text = pendingMessageSelection?.text;
+  const text = pendingMessageSelection?.reference.text;
   if (!text) {
     return;
   }
@@ -6727,6 +6909,7 @@ function preserveMessageTextSelection(conversation) {
 }
 
 function restoreMessageTextSelection(preserved) {
+  updateSelectionQuestion();
   if (!preserved) {
     if (!elements.selectionActions.hidden) {
       updateAskSelection();
@@ -6775,18 +6958,21 @@ function handleMessageSelectionKeyup(event) {
   }
 }
 
+function quoteSelectionText(text) {
+  return text.split(/\r\n?|\n/).map((line) => `> ${line}`).join("\n");
+}
+
 function promptWithSelections(text, selections) {
   if (selections.length === 0) {
     return text;
   }
-  const excerpts = selections.map((selection) => (
-    `Selection ${selection.number}:\n${selection.text
-      .split(/\r\n?|\n/)
-      .map((line) => `> ${line}`)
-      .join("\n")}`
-  )).join("\n\n");
-  const question = text.trim() ? text : "Please explain these selected passages.";
-  return `${question}\n\nSelected passages from the conversation:\n${excerpts}`;
+  const excerpts = selections.map((selection) => {
+    const question = selection.question
+      ? `${selectionQuestionPrefix}${selection.question.replaceAll("\n", "\n  ")}\n`
+      : "";
+    return `Selection ${selection.number}:\n${question}${quoteSelectionText(selection.text)}`;
+  }).join("\n\n");
+  return `${text.trim() ? `${text}\n\n` : ""}${selectionPromptHeading}${excerpts}`;
 }
 
 // A working-directory change reaches Copilot once, as the first line of the next message; the transcript shows only the typed text.
@@ -7008,7 +7194,7 @@ function updateMessagesInPlace(conversation, messages) {
 }
 
 function renderMessageSelectionSummary(message, messageIndex) {
-  const selections = Array.isArray(message.selections) ? message.selections : [];
+  const selections = message.selections ?? [];
   if (message.role !== "user" || selections.length === 0) {
     return null;
   }
@@ -7016,25 +7202,42 @@ function renderMessageSelectionSummary(message, messageIndex) {
   const row = document.createElement("div");
   row.className = "message-selection-row";
 
+  for (const selection of selections) {
+    if (!selection.question) {
+      continue;
+    }
+    const pair = document.createElement("button");
+    pair.type = "button";
+    pair.className = "message-selection-pair";
+    pair.title = `Jump to Selection ${selection.number}`;
+    pair.append(renderSelectionPassage(selection));
+    pair.addEventListener("click", () => jumpToSelection(selection));
+    row.append(pair);
+  }
+  const quotes = selections.filter((selection) => !selection.question);
+  if (quotes.length === 0) {
+    return row;
+  }
+
   const summary = document.createElement("button");
   summary.type = "button";
   summary.className = "message-selection-summary";
-  summary.title = selections.length === 1
+  summary.title = quotes.length === 1
     ? "Jump to the selected text"
     : "Choose a selected passage";
   summary.setAttribute(
     "aria-label",
-    selections.length === 1
+    quotes.length === 1
       ? "Jump to selected text in this message"
-      : `Show ${selections.length} selections attached to this message`
+      : `Show ${quotes.length} selections attached to this message`
   );
   summary.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-5 4v-4a2 2 0 0 1-3-2V6a2 2 0 0 1 2-2Z"></path><path d="M9 8h6m-6 3h4"></path></svg>';
   const label = document.createElement("span");
-  label.textContent = `${selections.length} selection${selections.length === 1 ? "" : "s"}`;
+  label.textContent = `${quotes.length} selection${quotes.length === 1 ? "" : "s"}`;
   summary.append(label);
 
   let menu = null;
-  if (selections.length > 1) {
+  if (quotes.length > 1) {
     menu = document.createElement("div");
     menu.className = "message-selection-menu";
     menu.id = `message-selection-menu-${messageIndex}`;
@@ -7043,7 +7246,7 @@ function renderMessageSelectionSummary(message, messageIndex) {
     menu.hidden = true;
     summary.setAttribute("aria-controls", menu.id);
     summary.setAttribute("aria-expanded", "false");
-    for (const selection of selections) {
+    for (const selection of quotes) {
       const option = document.createElement("button");
       option.type = "button";
       option.className = "message-selection-option";
@@ -7068,8 +7271,8 @@ function renderMessageSelectionSummary(message, messageIndex) {
   }
 
   summary.addEventListener("click", () => {
-    if (selections.length === 1) {
-      jumpToSelection(selections[0]);
+    if (quotes.length === 1) {
+      jumpToSelection(quotes[0]);
       return;
     }
     menu.hidden = !menu.hidden;
@@ -9160,7 +9363,7 @@ function activateComposerConversation(conversation = state.composer) {
 
 async function startNewConversation({ discardDraft = false } = {}) {
   const voiceSession = voiceInputState.session;
-  if (voiceSession) {
+  if (voiceSession?.input === elements.input) {
     if (discardDraft) {
       void stopVoiceInput(voiceSession, { discardResults: true });
     } else {
@@ -9226,6 +9429,7 @@ function applyFallbackConversationTitle(queuedPrompt, conversation) {
     .filter((attachment) => typeof attachment.name === "string")
     .map((attachment) => attachment.name);
   const source = queuedPrompt.displayText.trim() ||
+    queuedPrompt.selections.find((selection) => selection.question)?.question ||
     splitWorkingDirectoryNote(queuedPrompt.text).text.trim() ||
     (attachmentNames.length > 0 ? attachmentNames.join(", ") : "");
   const compact = cleanGeneratedConversationTitle(source);
@@ -10237,7 +10441,7 @@ async function sendPrompt(event) {
     return;
   }
   const voiceSession = voiceInputState.session;
-  if (voiceSession) {
+  if (voiceSession?.input === elements.input) {
     const conversation = currentComposerConversation();
     pendingVoiceSubmit = (async () => {
       await stopVoiceInput(voiceSession);
@@ -10298,7 +10502,7 @@ async function submitPrompt() {
   }
   const displayText = text.trim()
     ? text
-    : selections.length > 0
+    : selections.length > 0 && !selections.some((selection) => selection.question)
       ? "Please explain these selected passages."
       : text;
   const attachments = attachmentReferences.map((attachment) => ({ ...attachment }));
@@ -10337,9 +10541,10 @@ async function submitPrompt() {
     // A pending working-directory note goes with the first normal message after a change, never with a slash command.
     const pendingDirectory = conversation.sessionId ? pendingWorkingDirectoryNote(conversation.sessionId) : null;
     const attachNote = Boolean(pendingDirectory) && !text.trimStart().startsWith("/");
+    const selectedPrompt = promptWithSelections(displayText, selections);
     const promptText = attachNote
-      ? `${workingDirectoryNote(pendingDirectory)}\n\n${promptWithSelections(text, selections)}`
-      : promptWithSelections(text, selections);
+      ? `${workingDirectoryNote(pendingDirectory)}\n\n${selectedPrompt}`
+      : selectedPrompt;
     if (attachNote) {
       clearPendingWorkingDirectoryNote(conversation.sessionId);
     }
@@ -10547,6 +10752,7 @@ function enqueuePrompt(
     text,
     displayText,
     attachments,
+    selections,
     messageKey,
     reconnect,
     resume,
@@ -11041,13 +11247,59 @@ elements.messages.addEventListener("toggle", updateScrollToBottomButton, true);
 elements.selectionActions.addEventListener("mousedown", (event) => {
   event.preventDefault();
 });
-elements.askSelection.addEventListener("click", attachSelectedText);
+elements.askSelection.addEventListener("click", () => {
+  const selected = pendingMessageSelection;
+  if (selected) {
+    hideAskSelection();
+    showSelectionQuestion(selected);
+  }
+});
+elements.selectionQuestion.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void commitSelectionQuestion(false);
+});
+elements.selectionQuestionMic.addEventListener("click", () => {
+  elements.selectionQuestionInput.focus({ preventScroll: true });
+  toggleVoiceInput(elements.selectionQuestionInput);
+});
+elements.selectionQuestionInput.addEventListener("input", () => {
+  trackVoiceInputEdit(elements.selectionQuestionInput);
+  resizeSelectionQuestion();
+});
+if (/Mac|iPhone|iPad|iPod/.test(navigator.platform)) {
+  elements.selectionQuestionSendModifier.textContent = "\u2318";
+  elements.selectionQuestionSendModifier.setAttribute("aria-label", "Command");
+}
+elements.selectionQuestion.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeSelectionQuestion();
+    elements.input.focus({ preventScroll: true });
+  } else if (event.key === "Enter" && event.target === elements.selectionQuestionInput &&
+      (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    if (!event.repeat) {
+      void commitSelectionQuestion(event.metaKey || event.ctrlKey);
+    }
+  }
+});
+document.addEventListener("scroll", updateSelectionQuestion, { passive: true, capture: true });
+window.addEventListener("resize", resizeSelectionQuestion);
 elements.askBranchSelection.innerHTML = branchIconMarkup;
 elements.askBranchSelection.addEventListener("click", askSelectionInSeparateConversation);
 for (const button of elements.speakSelectionButtons) {
   button.addEventListener("click", () => speakSelectedText(button.dataset.speechLanguage));
 }
 document.addEventListener("pointerdown", (event) => {
+  if (elements.selectionQuestion.contains(event.target)) {
+    return;
+  }
+  if (selectionQuestion) {
+    closeSelectionQuestion();
+  }
   keyboardSelectionInProgress = false;
   for (const row of elements.messages.querySelectorAll(".message-selection-row")) {
     const menu = row.querySelector(".message-selection-menu");
@@ -11344,24 +11596,12 @@ elements.fileInput.addEventListener("change", () => {
   void addFiles(elements.fileInput.files);
   elements.fileInput.value = "";
 });
-elements.voiceInput.addEventListener("click", () => {
-  if (voiceInputState.session) {
-    void stopVoiceInput();
-  } else {
-    startVoiceInput();
-  }
-});
+elements.voiceInput.addEventListener("click", () => toggleVoiceInput(elements.input));
 elements.input.addEventListener("input", () => {
   const conversation = currentComposerConversation();
   conversation.draft = elements.input.value;
   conversation.draftRevision += 1;
-  const session = voiceInputState.session;
-  if (session?.conversation === conversation && !updateVoiceInputRangeAfterEdit(session, elements.input.value)) {
-    void stopVoiceInput(session, {
-      discardResults: true,
-      notice: "Voice input stopped because the dictated text was edited."
-    });
-  }
+  trackVoiceInputEdit(elements.input);
   resizePromptInput();
 });
 elements.input.addEventListener("paste", handlePaste);
@@ -11572,7 +11812,9 @@ elements.permissionCancel.addEventListener("click", (event) => {
 elements.input.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
-    elements.composer.requestSubmit();
+    if (!event.repeat) {
+      elements.composer.requestSubmit();
+    }
   }
 });
 
@@ -11602,7 +11844,8 @@ changesPanel = initChangesPanel({
     { edit: true }
   ),
   insertIntoComposer,
-  addSelection: addComposerSelection,
+  askAboutSelection: showSelectionQuestion,
+  onDiffRendered: restoreDiffSelectionQuestion,
   changeWorkingDirectory,
   onDecisionChange: setMoreActionsDecisionAttention,
   onRepositoryChange: refreshComposerAgents,

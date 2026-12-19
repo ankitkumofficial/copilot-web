@@ -154,6 +154,31 @@
           </button>
         </div>
 
+        <form id="selection-question" class="selection-actions selection-question" aria-label="Ask Copilot about selected text" hidden>
+          <textarea id="selection-question-input" rows="1" aria-label="Question about selected text"
+            aria-describedby="selection-question-shortcuts" placeholder="Ask about this text..." autocomplete="off"></textarea>
+          <span id="selection-question-shortcuts" class="visually-hidden">Enter adds to the draft; Shift plus Enter adds a line; Command or Control plus Enter sends.</span>
+          <div class="selection-question-actions">
+            <button id="selection-question-mic" type="button" class="selection-question-button"
+              aria-label="Start voice input" aria-pressed="false" aria-describedby="selection-question-voice-status" disabled>
+            </button>
+            <span class="selection-question-submit">
+              <button id="add-selection-question" type="submit" class="selection-question-button send-button"
+                aria-label="Add question to draft" aria-describedby="selection-question-hint">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"></path></svg>
+              </button>
+              <span id="selection-question-hint" class="selection-question-hint" role="tooltip">
+                <span>Add to draft <kbd>Enter</kbd></span>
+                <span>Send now <span class="selection-question-keys"><kbd id="selection-question-send-modifier">Ctrl</kbd><kbd>Enter</kbd></span></span>
+              </span>
+            </span>
+          </div>
+          <p id="selection-question-source-status" class="selection-question-source-status" role="status" hidden>
+            This passage is no longer visible in the diff. You can still add the original selection.
+          </p>
+          <p id="selection-question-voice-status" class="voice-input-status selection-question-voice-status" role="status" hidden></p>
+        </form>
+
         <form id="composer" class="composer">
           <div id="pending-send-reviews" class="pending-send-reviews" aria-label="Messages awaiting review" hidden></div>
           <div

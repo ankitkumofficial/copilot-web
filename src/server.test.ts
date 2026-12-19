@@ -7945,7 +7945,10 @@ test("updates an active conversation's argument hint on agent switch and browser
     document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
   `);
   await waitFor(`document.querySelector("#selection-actions")?.hidden === false`);
-  await evaluate(`document.querySelector("#ask-selection").click()`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+  `);
   assert.equal(await evaluate(`${input}.placeholder`), "Ask Copilot about these selections...");
   await evaluate(`document.querySelector(".selection-card-remove").click()`);
   assert.equal(await evaluate(`${input}.placeholder`), "State the file and what to review.");
@@ -9643,7 +9646,7 @@ test("keeps scroll positions independent when switching conversations", {
   assert.equal(await evaluate(`document.querySelector("#messages").scrollTop`), 150);
 });
 
-test("attaches multiple selections and briefly highlights their source messages", {
+test("attaches multiple inline questions with Enter and sends the draft with Cmd+Enter", {
   skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
   timeout: 20_000
 }, async (t) => {
@@ -9651,7 +9654,7 @@ test("attaches multiple selections and briefly highlights their source messages"
     existingSession: true,
     historyText: "Earlier answer with a distinctive detail. Final response has the exact selected phrase."
   });
-  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
+  const { command, sessionId, evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, mockSpeechRecognition);
   await command("Emulation.setDeviceMetricsOverride", {
     width: 1200, height: 900, deviceScaleFactor: 1, mobile: false
   }, sessionId);
@@ -9704,11 +9707,77 @@ test("attaches multiple selections and briefly highlights their source messages"
   `);
   await selectText(".message.user .message-body", "GoCD");
   await evaluate(`document.querySelector("#ask-selection").click()`);
+  const questionInput = `document.querySelector("#selection-question-input")`;
+  assert.equal(await evaluate(`document.activeElement === ${questionInput}`), true);
+  assert.equal(await evaluate(`document.querySelector("#selection-list").children.length`), 0);
+  assert.equal(await evaluate(`
+    [...window.CSS.highlights.get("copilot-web-selection-question")][0].toString()
+  `), "GoCD");
+  const hint = `document.querySelector("#selection-question-hint")`;
+  const hintVisibility = `getComputedStyle(${hint}).visibility`;
+  const popupLayout = `(() => {
+    const field = ${questionInput}.getBoundingClientRect();
+    const add = document.querySelector("#add-selection-question").getBoundingClientRect();
+    const popup = document.querySelector("#selection-question").getBoundingClientRect();
+    return {
+      controlsBelow: add.top >= field.bottom,
+      insideViewport: popup.left >= 0 && popup.right <= innerWidth && popup.top >= 0 && popup.bottom <= innerHeight,
+      height: popup.height
+    };
+  })()`;
+  const compact = await evaluate(popupLayout) as { controlsBelow: boolean; height: number };
+  assert.equal(compact.controlsBelow, false);
+  assert.equal(await evaluate(`(() => {
+    const root = document.documentElement;
+    const theme = root.getAttribute("data-theme");
+    const stylesMatch = ["light", "dark"].every((mode) => {
+      root.dataset.theme = mode;
+      return getComputedStyle(${hint}).backgroundColor === getComputedStyle(document.querySelector("#model-options")).backgroundColor &&
+        getComputedStyle(document.querySelector("#add-selection-question")).backgroundColor ===
+        getComputedStyle(document.querySelector("#send-prompt")).backgroundColor;
+    });
+    if (theme === null) root.removeAttribute("data-theme");
+    else root.dataset.theme = theme;
+    return stylesMatch;
+  })()`), true);
+  assert.equal(await evaluate(hintVisibility), "hidden");
+  const arrow = await evaluate(`(() => {
+    const bounds = document.querySelector("#add-selection-question").getBoundingClientRect();
+    return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  })()`) as { x: number; y: number };
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", ...arrow }, sessionId);
+  assert.equal(await evaluate(hintVisibility), "visible");
+  assert.deepEqual(await evaluate(`[...${hint}.children].map((row) => [
+    row.firstChild.textContent.trim(), row.querySelectorAll("kbd").length
+  ])`), [["Add to draft", 1], ["Send now", 2]]);
+  await command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }, sessionId);
+  assert.equal(await evaluate(hintVisibility), "hidden");
+  await command("Input.insertText", {
+    text: "Can you explain this in a different way and include an example that walks through what happens next?"
+  }, sessionId);
+  await waitFor(`${popupLayout}.controlsBelow`);
+  const expanded = await evaluate(popupLayout) as typeof compact & { insideViewport: boolean };
+  assert.equal(expanded.insideViewport, true);
+  assert.ok(expanded.height > compact.height);
+  await evaluate(`${questionInput}.select()`);
+  await command("Input.insertText", { text: "What is GoCD?" }, sessionId);
+  await waitFor(`!${popupLayout}.controlsBelow`);
+  assert.deepEqual(await evaluate(popupLayout), compact);
+  await evaluate(`${questionInput}.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", bubbles: true, isComposing: true
+  }))`);
+  assert.equal(await evaluate(`document.querySelector("#selection-question").hidden`), false);
+  await pressBrowserKey(command, sessionId, "Enter");
   assert.equal(
     await evaluate(`document.querySelector("#prompt-input").value`),
     "Keep this question"
   );
   assert.equal(await evaluate(`document.querySelector("#selection-list").children.length`), 1);
+  assert.equal(await evaluate(`document.querySelector(".selection-card-question").textContent`), "What is GoCD?");
+  assert.equal(await evaluate(`document.querySelector("#selection-question").hidden`), true);
+  await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", bubbles: true, repeat: true
+  }))`);
   assert.equal(
     await evaluate(`document.querySelector(".selection-card-label").textContent`),
     "Selection 1"
@@ -9719,6 +9788,24 @@ test("attaches multiple selections and briefly highlights their source messages"
     "Final response has the exact selected phrase."
   );
   await evaluate(`document.querySelector("#ask-selection").click()`);
+  const mic = `document.querySelector("#selection-question-mic")`;
+  const recognition = `window.speechRecognitionTest.instances[0]`;
+  await evaluate(`${mic}.click()`);
+  assert.equal(await evaluate(`${mic}.dataset.state`), "recording");
+  await evaluate(`
+    ${recognition}.emit([{ transcript: "What makes this", isFinal: false }]);
+    ${recognition}.stop = () => {};
+  `);
+  assert.equal(await evaluate(`${questionInput}.value`), "What makes this");
+  assert.equal(await evaluate(`document.querySelector("#prompt-input").value`), "Keep this question");
+  await pressBrowserKey(command, sessionId, "Enter");
+  assert.equal(await evaluate(`${mic}.dataset.state`), "stopping");
+  assert.equal(await evaluate(`document.querySelector("#selection-list").children.length`), 1);
+  await evaluate(`
+    ${recognition}.emit([{ transcript: "What makes this phrase exact?", isFinal: true }]);
+    ${recognition}.onend({ type: "end" });
+  `);
+  await waitFor(`document.querySelector("#selection-list").children.length === 2`);
   assert.equal(await evaluate(`document.querySelector("#prompt-input").value`), "Keep this question");
   assert.deepEqual(await evaluate(`
     [...document.querySelectorAll(".selection-card-label")].map((label) => label.textContent)
@@ -9787,26 +9874,38 @@ test("attaches multiple selections and briefly highlights their source messages"
     !document.querySelector(".message.assistant .message-body").classList.contains("selection-flash")
   `);
 
-  await evaluate(`document.querySelector("#composer").requestSubmit()`);
+  assert.equal((await server.requests()).filter((request) => request.method === "session/prompt").length, 0);
+  await selectText(".message.assistant .message-body", "distinctive detail");
+  await evaluate(`document.querySelector("#ask-selection").click()`);
+  await command("Input.insertText", { text: "Which detail?" }, sessionId);
+  await command("Input.dispatchKeyEvent", {
+    type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 4
+  }, sessionId);
+  await command("Input.dispatchKeyEvent", {
+    type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 4
+  }, sessionId);
   await waitFor(`document.querySelector("#messages").textContent.includes("Done.")`);
   const prompts = (await server.requests()).filter((request) => request.method === "session/prompt");
-  assert.equal(
-    prompts.at(-1)?.text,
-    "Keep this question\n\nSelected passages from the conversation:\nSelection 1:\n> GoCD\n\nSelection 2:\n> Final response has the exact selected phrase."
-  );
+  assert.deepEqual(prompts.map((prompt) => prompt.text), [
+    "Keep this question\n\nSelected passages from the conversation:\n" +
+    "Selection 1:\nQuestion: What is GoCD?\n> GoCD\n\n" +
+    "Selection 2:\nQuestion: What makes this phrase exact?\n> Final response has the exact selected phrase.\n\n" +
+    "Selection 3:\nQuestion: Which detail?\n> distinctive detail"
+  ]);
   assert.equal(await evaluate(`document.querySelector("#selection-list").children.length`), 0);
-  assert.equal(
-    await evaluate(`document.querySelector(".message.user .message-selection-summary").textContent`),
-    "2 selections"
-  );
-  await evaluate(`document.querySelector(".message-selection-summary").click()`);
-  assert.equal(await evaluate(`document.querySelector(".message-selection-menu").hidden`), false);
-  await evaluate(`document.querySelector('[aria-label="Jump to Selection 2 at its source"]').click()`);
+  const pairs = `document.querySelectorAll(".message.user .message-selection-pair")`;
+  assert.deepEqual(await evaluate(`[...${pairs}].map((pair) => [...pair.children].map((child) => child.textContent))`), [
+    ["What is GoCD?", "GoCD"],
+    ["What makes this phrase exact?", "Final response has the exact selected phrase."],
+    ["Which detail?", "distinctive detail"]
+  ]);
+  await evaluate(`${pairs}[1].click()`);
   await waitFor(`
     ${highlightedText} === "Final response has the exact selected phrase." &&
     (Boolean(window.CSS.highlights?.get("copilot-web-source-selection")) ||
       document.querySelector(".message.assistant .message-body").classList.contains("selection-flash"))
   `);
+  assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
 });
 
 const mockSpeechSynthesis = `
@@ -10329,7 +10428,10 @@ test("shows selection actions after triple-clicking a whole message paragraph", 
   await waitFor(`window.getSelection().toString().includes("Only one paragraph lives in this answer.")`);
   await waitFor(`!document.querySelector("#selection-actions").hidden`);
 
-  await evaluate(`document.querySelector("#ask-selection").click()`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+  `);
   assert.equal(
     await evaluate(`document.querySelector(".selection-card-label").textContent`),
     "Selection 1"
@@ -10414,8 +10516,11 @@ test("keeps multi-block selections, Ask Copilot, and highlights through re-rende
   assert.equal(compact(selectedText), "paragraphtext.FirstlistitemSecond");
   assert.match(selectedText, /\n/);
   await waitFor(`!document.querySelector("#selection-actions").hidden`);
-  await evaluate(`document.querySelector("#ask-selection").click()`);
-  await evaluate(`document.querySelector('[aria-label="Jump to Selection 1 at its source"]').click()`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+    document.querySelector('[aria-label="Jump to Selection 1 at its source"]').click();
+  `);
   await waitFor(`${highlightedText}.replace(/\\s+/g, "") === "paragraphtext.FirstlistitemSecond"`);
   assert.equal(await evaluate(`document.querySelector("#selection-status").hidden`), true);
 
@@ -10440,7 +10545,10 @@ test("keeps multi-block selections, Ask Copilot, and highlights through re-rende
     compact(String(await evaluate(`window.getSelection().toString()`))),
     "paragraphtext.FirstlistitemSecond"
   );
-  await evaluate(`document.querySelector("#ask-selection").click()`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+  `);
   assert.deepEqual(await evaluate(`
     [...document.querySelectorAll(".selection-card-label")].map((label) => label.textContent)
   `), ["Selection 1", "Selection 2"]);
@@ -10456,7 +10564,8 @@ test("diff selections can be asked about, reopen their passage with a highlight,
   const repo = await createTestRepository(path.join(server.projectsDirectory, "app"), {
     "src/a.txt": "one\ntwo\nthree\nfour\n"
   });
-  await writeFile(path.join(repo, "src", "a.txt"), "one\nTWO\nthree\nfour\nfive\n");
+  const file = path.join(repo, "src", "a.txt");
+  await writeFile(file, "one\nTWO\nthree\nfour\nfive\n");
   const { command, sessionId, evaluate, waitFor, reload } = await startTestBrowser(t, server.baseUrl);
   await command("Emulation.setDeviceMetricsOverride", {
     width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false
@@ -10493,7 +10602,33 @@ test("diff selections can be asked about, reopen their passage with a highlight,
   })()`);
   await waitFor(`!document.querySelector("#changes-selection-actions").hidden`);
   await evaluate(`document.querySelector("#changes-ask-selection").click()`);
+  await command("Input.insertText", { text: "Why did these lines change?" }, sessionId);
+
+  const draftRange = `[...(window.CSS.highlights.get("copilot-web-selection-question") ?? [])][0]`;
+  const popup = `document.querySelector("#selection-question")`;
+  const sourceNotice = `document.querySelector("#selection-question-source-status")`;
+  const relocated = "intro\none\nTWO\nthree\nfour\nfive\n";
+  await evaluate(`window.originalDiffAnchor = ${draftRange}.startContainer`);
+  await writeFile(file, relocated);
+  await evaluate(`document.querySelector("#changes-refresh").click()`);
+  await waitFor(`!window.originalDiffAnchor.isConnected &&
+    ${draftRange}?.startContainer?.isConnected && ${draftRange}?.startContainer?.textContent === "TWO" &&
+    ${draftRange}?.endContainer?.textContent === "five"`);
+  assert.equal(await evaluate(`${popup}.hidden || !${sourceNotice}.hidden`), false);
+
+  await writeFile(file, "intro\none\nREPLACED\nthree\nfour\nfive\nsix\n");
+  await evaluate(`document.querySelector("#changes-refresh").click()`);
+  await waitFor(`document.querySelector("#changes-diff-body").textContent.includes("REPLACED") &&
+    !${sourceNotice}.hidden`);
+  assert.equal(await evaluate(`${draftRange} === undefined`), true);
+  assert.equal(await evaluate(`document.querySelector("#selection-question-input").value`), "Why did these lines change?");
+
+  await writeFile(file, relocated);
+  await evaluate(`document.querySelector("#changes-refresh").click()`);
+  await waitFor(`${sourceNotice}.hidden && ${draftRange}?.startContainer?.textContent === "TWO"`);
+  await pressBrowserKey(command, sessionId, "Enter");
   await waitFor(`document.querySelectorAll(".selection-card").length === 1`);
+  assert.equal(await evaluate(`document.querySelector(".selection-card-question").textContent`), "Why did these lines change?");
   assert.deepEqual(await evaluate(`[...document.querySelectorAll(".selection-card-text")].map((text) => text.textContent)`), [
     "TWO\nthree\nfour\nfive"
   ]);
@@ -10514,20 +10649,28 @@ test("diff selections can be asked about, reopen their passage with a highlight,
 
   // The card travels with the message, and the sent selection opens the same passage after a refresh.
   await evaluate(`document.querySelector("#composer").requestSubmit()`);
+  await server.waitForPrompt(workingDirectoryNotePrompt(repo,
+    "Selected passages from the conversation:\nSelection 1:\nQuestion: Why did these lines change?\n> TWO\n> three\n> four\n> five"
+  ));
   await waitFor(`document.querySelector("#messages").textContent.includes("Done.")`);
-  await waitFor(`Boolean(document.querySelector(".message.user .message-selection-summary"))`);
+  const pair = `document.querySelector(".message.user .message-selection-pair")`;
+  const hasExtraBubble = `Boolean(${pair}.closest(".message")
+    .querySelector(".message-body")?.getClientRects().length)`;
+  await waitFor(`Boolean(${pair})`);
+  assert.equal(await evaluate(hasExtraBubble), false);
   await evaluate(`document.querySelector("#changes-diff-close").click()`);
   await waitFor(`document.querySelector("#changes-diff").hidden === true`);
-  await evaluate(`document.querySelector(".message.user .message-selection-summary").click()`);
+  await evaluate(`${pair}.click()`);
   await waitFor(`Boolean(window.CSS.highlights?.get("copilot-web-diff-selection"))`);
   assert.equal(await evaluate(highlightedText), passage);
   await waitFor(`!window.CSS.highlights.has("copilot-web-diff-selection")`);
 
   await reload();
   await waitFor(`document.querySelector("#messages")?.getAttribute("aria-busy") === "false" &&
-    Boolean(document.querySelector(".message.user .message-selection-summary")) &&
+    ${pair}?.querySelector(".selection-card-question").textContent === "Why did these lines change?" &&
     document.querySelector("#changes-badge")?.textContent === "1"`);
-  await evaluate(`document.querySelector(".message.user .message-selection-summary").click()`);
+  assert.equal(await evaluate(hasExtraBubble), false);
+  await evaluate(`${pair}.click()`);
   await waitFor(`Boolean(window.CSS.highlights?.get("copilot-web-diff-selection"))`);
   assert.equal(await evaluate(highlightedText), passage);
 
@@ -10535,7 +10678,7 @@ test("diff selections can be asked about, reopen their passage with a highlight,
   await waitFor(`!window.CSS.highlights.has("copilot-web-diff-selection")`);
   await evaluate(`document.querySelector("#changes-toggle").click()`);
   await waitFor(`document.querySelector("#changes-panel").hidden === true`);
-  await evaluate(`document.querySelector(".message.user .message-selection-summary").click()`);
+  await evaluate(`${pair}.click()`);
   await waitFor(`!document.querySelector("#changes-panel").hidden &&
     Boolean(window.CSS.highlights?.get("copilot-web-diff-selection"))`);
   assert.equal(await evaluate(highlightedText), passage);
@@ -10543,7 +10686,7 @@ test("diff selections can be asked about, reopen their passage with a highlight,
   // Without the CSS Highlight API, the browser's own selection marks the passage instead.
   await waitFor(`!window.CSS.highlights.has("copilot-web-diff-selection")`);
   await evaluate(`window.Highlight = undefined`);
-  await evaluate(`document.querySelector(".message.user .message-selection-summary").click()`);
+  await evaluate(`${pair}.click()`);
   await waitFor(`document.querySelector("#changes-diff-body").classList.contains("selection-flash")`);
   assert.equal(await evaluate(`window.getSelection().toString().includes("TWO") &&
     window.getSelection().toString().includes("five")`), true);
@@ -10553,10 +10696,60 @@ test("diff selections can be asked about, reopen their passage with a highlight,
   // Once the file is back to unchanged, the sent passage cannot be shown and the user is told why.
   testGit(repo, "checkout", "--", "src/a.txt");
   await evaluate(`document.querySelector("#changes-diff-close")?.click()`);
-  await evaluate(`document.querySelector(".message.user .message-selection-summary").click()`);
+  await evaluate(`${pair}.click()`);
   await waitFor(`document.querySelector("#selection-status").textContent.includes("no uncommitted changes")`);
   assert.equal(await evaluate(`document.querySelector("#changes-diff").hidden`), true);
   assert.deepEqual(await evaluate(`window.testBrowserErrors`), []);
+});
+
+test("restores each question from its own prompt when another draft has the same text", {
+  skip: existsSync(chromePath) ? false : "Chrome is not installed; set CHROME_BIN to run browser tests",
+  timeout: 20_000
+}, async (t) => {
+  const displayText = "Explain this.";
+  const withSelection = (question: string, text: string) =>
+    `${displayText}\n\nSelected passages from the conversation:\nSelection 1:\nQuestion: ${question}\n> ${text}`;
+  const oldPrompt = withSelection("Old question?", "old passage");
+  const newPrompt = withSelection("New question?", "new passage");
+  const events = [
+    nativeTranscriptEvent("user.message", "original", "Read both passages.", 0),
+    nativeTranscriptEvent("assistant.message", "passages", "The old passage and the new passage.", 1),
+    nativeTranscriptEvent("user.message", "old-question", oldPrompt, 2),
+    nativeTranscriptEvent("assistant.message", "old-answer", "An earlier answer.", 3),
+    nativeTranscriptEvent("user.message", "plain", displayText, 4),
+    nativeTranscriptEvent("assistant.message", "plain-answer", "Another answer.", 5),
+    nativeTranscriptEvent("user.message", "new-question", newPrompt, 6)
+  ];
+  const server = await startTestServer(t, { existingSession: true, nativeMessages: true, nativeHistory: { events } });
+  const stored = {
+    [server.sessionId]: [{
+      promptText: newPrompt,
+      displayText,
+      messageId: "new-question",
+      selections: [{
+        id: "selection-1", number: 1, text: "new passage", question: "New question?",
+        sessionId: server.sessionId, sourceMessageId: "passages", messageIndex: 1,
+        startPath: [], endPath: [], startOffset: 0, endOffset: 0
+      }],
+      createdAt: Date.now()
+    }]
+  };
+  const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl, `
+    localStorage.setItem("copilot-web-selection-messages", ${JSON.stringify(JSON.stringify(stored))});
+  `);
+  const session = `document.querySelector('[data-session-id="${server.sessionId}"]')`;
+  await waitFor(`Boolean(${session})`);
+  await evaluate(`${session}.click()`);
+  const users = `document.querySelectorAll("#messages .message.user")`;
+  await waitFor(`${users}.length === 4 && document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
+  assert.deepEqual(await evaluate(`[...${users}].slice(1).map((message) => [
+    message.querySelector(".message-body").textContent,
+    ...[...message.querySelectorAll(".message-selection-pair > span")].map((span) => span.textContent)
+  ])`), [
+    [displayText, "Old question?", "old passage"],
+    [displayText],
+    [displayText, "New question?", "new passage"]
+  ]);
 });
 
 test("restores sent selection chips and source links after a page refresh", {
@@ -10614,7 +10807,10 @@ test("restores sent selection chips and source links after a page refresh", {
   `);
   assert.equal(askSelectionWasHidden, true);
   await waitFor(`!document.querySelector("#selection-actions").hidden`);
-  await evaluate(`document.querySelector("#ask-selection").click()`);
+  await evaluate(`
+    document.querySelector("#ask-selection").click();
+    document.querySelector("#selection-question").requestSubmit();
+  `);
   assert.equal(await evaluate(`document.querySelector("#selection-list").children.length`), 1);
 
   await evaluate(`
@@ -13659,13 +13855,25 @@ test("renders user Markdown in live and restored history, rich copies, and selec
     })()
   `);
   await waitFor(`!document.querySelector("#selection-actions").hidden`);
+  const question = "Explain this.\nGive an example.";
   await evaluate(`
     document.querySelector("#ask-selection").click();
-    ${input}.value = "Explain this.";
-    ${input}.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("#composer").requestSubmit();
   `);
-  await server.waitForPrompt("Explain this.\n\nSelected passages from the conversation:\nSelection 1:\n> Keep this formatting");
+  await command("Input.insertText", { text: "Explain this." }, sessionId);
+  await command("Input.dispatchKeyEvent", {
+    type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8, text: "\r"
+  }, sessionId);
+  await command("Input.dispatchKeyEvent", {
+    type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8
+  }, sessionId);
+  await command("Input.insertText", { text: "Give an example." }, sessionId);
+  assert.equal(await evaluate(`document.querySelector("#selection-question-input").value`), question);
+  const promptCount = (await server.requests()).filter((request) => request.method === "session/prompt").length;
+  await evaluate(`document.querySelector("#add-selection-question").click()`);
+  assert.equal(await evaluate(`document.querySelector("#selection-list .selection-card-question")?.textContent`), question);
+  assert.equal((await server.requests()).filter((request) => request.method === "session/prompt").length, promptCount);
+  await evaluate(`document.querySelector("#composer").requestSubmit()`);
+  await server.waitForPrompt("Selected passages from the conversation:\nSelection 1:\nQuestion: Explain this.\n  Give an example.\n> Keep this formatting");
   await waitFor(`document.querySelectorAll(".message.assistant").length === 3 &&
     document.querySelector("#messages").getAttribute("aria-busy") === "false"`);
   await evaluate(`
@@ -13674,8 +13882,8 @@ test("renders user Markdown in live and restored history, rich copies, and selec
   `);
   await command("Page.reload", {}, sessionId);
   await waitFor(`!window.beforeSelectionSourceReload &&
-    document.querySelector(".message-selection-summary")?.textContent === "1 selection"`);
-  await evaluate(`document.querySelector(".message-selection-summary").click()`);
+    document.querySelector(".message-selection-pair .selection-card-question")?.textContent === ${JSON.stringify(question)}`);
+  await evaluate(`document.querySelector(".message-selection-pair").click()`);
   await waitFor(`(window.CSS.highlights?.get("copilot-web-source-selection")
     ? [...window.CSS.highlights.get("copilot-web-source-selection")].map((range) => range.toString()).join("")
     : window.getSelection().toString()) === "Keep this formatting"`);

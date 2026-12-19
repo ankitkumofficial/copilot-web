@@ -135,7 +135,8 @@ function editorUrl(template, absolutePath, line) {
 export function initChangesPanel({
   api,
   insertIntoComposer,
-  addSelection = () => {},
+  askAboutSelection,
+  onDiffRendered = () => {},
   attachFiles,
   changeWorkingDirectory,
   terminal = null,
@@ -1730,6 +1731,7 @@ export function initChangesPanel({
     el.panel.classList.toggle("has-diff", Boolean(file));
     if (!file) {
       el.panel.dataset.view = "list";
+      onDiffRendered();
       return;
     }
     el.diffTitle.textContent = file.path;
@@ -1766,6 +1768,13 @@ export function initChangesPanel({
     el.full.disabled = !hasDiffText && !s.full;
     renderEditorLink();
 
+    renderDiffBody(file, entry);
+    if (!s.diffLoading) {
+      onDiffRendered();
+    }
+  }
+
+  function renderDiffBody(file, entry) {
     el.diffBody.replaceChildren();
     if (s.diffLoading) {
       el.diffBody.append(element("p", "changes-diff-state", "Loading diff…"));
@@ -1948,6 +1957,28 @@ export function initChangesPanel({
     return el.diffBody.querySelector(
       `tbody[data-hunk-index="${segment.hunkIndex}"] > tr.diff-line[data-line-index="${segment.lineIndex}"]`
     );
+  }
+
+  function findSelectionRange(reference) {
+    if (!s.open || !s.parsedDiff || s.repository !== reference.repository ||
+        s.openFile?.path !== reference.path || s.openFile.section !== reference.section) {
+      return null;
+    }
+    const segments = locateDiffSegments(s.parsedDiff, reference.segments);
+    if (!segments) {
+      return null;
+    }
+    const first = segments[0];
+    const last = segments.at(-1);
+    const start = diffRowFor(first)?.querySelector(".diff-code")?.firstChild;
+    const end = diffRowFor(last)?.querySelector(".diff-code")?.firstChild;
+    if (!start || !end) {
+      return null;
+    }
+    const range = document.createRange();
+    range.setStart(start, first.start);
+    range.setEnd(end, last.end);
+    return range;
   }
 
   // Paints the highlighted passage. Returns false while one of its lines is not rendered, which the render limit can cause.
@@ -2144,7 +2175,7 @@ export function initChangesPanel({
       hideDiffSelectionActions();
       return;
     }
-    pendingDiffSelection = selected.reference;
+    pendingDiffSelection = selected;
     placeDiffSelectionActions(bounds);
   }
 
@@ -2159,6 +2190,7 @@ export function initChangesPanel({
     renderToolbar();
     filesPanel?.setRepository(s.repository);
     if (!s.open) {
+      onDiffRendered();
       return;
     }
     renderHeader();
@@ -2690,14 +2722,12 @@ export function initChangesPanel({
     event.preventDefault();
   });
   el.askSelection.addEventListener("click", () => {
-    const reference = pendingDiffSelection;
-    if (!reference) {
+    const selected = pendingDiffSelection;
+    if (!selected) {
       return;
     }
     hideDiffSelectionActions();
-    window.getSelection()?.removeAllRanges();
-    restoreWidth();
-    addSelection(reference);
+    askAboutSelection(selected, restoreWidth);
   });
   el.diffBody.addEventListener("scroll", updateDiffSelectionActions, { passive: true });
   window.addEventListener("resize", updateDiffSelectionActions);
@@ -2897,6 +2927,7 @@ export function initChangesPanel({
 
   return {
     revealSelection: revealDiffSelection,
+    findSelectionRange,
     get open() {
       return s.open;
     },

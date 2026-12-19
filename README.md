@@ -112,12 +112,18 @@ remote service.
   history, including after a page reload. Literal Markdown characters in rich
   text are escaped on send so they do not become unintended formatting.
 - Select text in a user or Copilot message, or in a file's diff, and choose
-  **Ask Copilot** to attach it as a numbered selection card; add multiple
-  selections to one follow-up. Composer cards and sent-message selection chips
-  return to their source (the message, or the file's diff) and briefly highlight
-  the selected text; sent-message formatting is restored after a browser
-  refresh. This formatting is stored in browser storage, capped to recent
-  entries, and pruned when a conversation no longer exists.
+  **Ask Copilot** to type or dictate a question next to the selection. **Enter**
+  or clicking the arrow adds the question and passage to the draft without
+  sending; **Cmd+Enter** (**Ctrl+Enter** on other platforms) sends the draft. The field
+  expands as you type; **Shift+Enter** adds a line. Hover over the arrow to
+  see the add and send shortcuts.
+  Repeat to add several questions to one message. Leave the question blank to
+  attach just the passage. If you send only inline questions, the cards appear
+  without a separate chat bubble. Composer cards and sent-message cards return to
+  their source and briefly highlight the selected text. If a diff changes while
+  you type, you can still add the original selection. Sent-message formatting
+  is restored after a browser refresh. This formatting is stored in browser
+  storage, capped to recent entries, and pruned when a conversation no longer exists.
 - Next to **Ask Copilot**, choose the **EN** or **DE** speaker to read the
   selected text aloud in English or German. Click the same speaker again to
   stop; choosing the other one switches language. With
@@ -306,8 +312,8 @@ remote service.
   files, folders, binary files, and files too large to diff. The panel shows status,
   line counts, renames, and renders unified diffs with line numbers. It offers
   **Ask Copilot** (inserts a reference into the message without sending),
-  **Attach diff**, copy actions, a wrap toggle, and a full-file view. Selected
-  diff text can be asked about too; its selection card reopens the diff and
+  **Attach diff**, copy actions, a wrap toggle, and a full-file view. Selecting
+  diff text opens the same inline **Ask Copilot** flow; its card reopens the diff and
   highlights those lines. The
   repository is the one containing the conversation's newest successful `edit` or
   `create`. That is found by replaying the conversation's history once, then followed
