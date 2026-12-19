@@ -1,33 +1,30 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { test } from "node:test";
 import {
   createGoogleSpeech,
-  loadSpeechCredentials,
   parseSpeechSettings,
+  readSpeechCredentials,
   speechDefaults,
   SpeechSettingsError,
   SpeechUpstreamError,
   splitSpeechText,
-  type SpeechRequestClient
+  type SpeechCredentials,
+  type SpeechFetch
 } from "./google-speech.js";
 
-const speechKey = {
-  type: "service_account",
-  project_id: "copilot-web-test",
-  client_email: "tts@example.iam.gserviceaccount.com",
-  private_key: "-----BEGIN PRIVATE KEY-----\n"
+const speechCredentials: SpeechCredentials = {
+  projectId: "copilot-web-test",
+  apiKey: "test-speech-api-key"
 };
 const speechEndpoint = "https://aiplatform.googleapis.com/v1/projects/copilot-web-test/locations/global/publishers/google/models/gemini-3.8-flash-lite-tts:generateContent";
 
-function requestText(data: object): string {
-  return (data as { contents: Array<{ parts: Array<{ text: string }> }> }).contents[0]?.parts[0]?.text ?? "";
+function requestText(body: string): string {
+  const parsed = JSON.parse(body) as { contents: Array<{ parts: Array<{ text: string }> }> };
+  return parsed.contents[0]?.parts[0]?.text ?? "";
 }
 
-function audioResponse<T>(inlineData: { mimeType: string; data: string }): { data: T } {
-  return { data: { candidates: [{ content: { parts: [{ inlineData }] } }] } as unknown as T };
+function audioResponse(inlineData: { mimeType: string; data: string }): Response {
+  return Response.json({ candidates: [{ content: { parts: [{ inlineData }] } }] });
 }
 
 function wavBase64(pcm: Buffer, sampleRate = 24_000): string {
@@ -60,23 +57,21 @@ test("counts umlauts and emoji by bytes without breaking characters", () => {
   assert.deepEqual(splitSpeechText("😀".repeat(5), 9), ["😀😀", "😀😀", "😀"]);
 });
 
-test("synthesizes each piece with Gemini TTS and joins the WAV audio in text order", async () => {
-  const requests: Array<{ url: string; data: object }> = [];
-  const client: SpeechRequestClient = {
-    async request<T>(options: { url: string; method: "POST"; data: object; timeout: number }) {
-      requests.push({ url: options.url, data: options.data });
-      const text = requestText(options.data);
-      if (text.startsWith("a")) {
-        // The first piece finishes last, so only ordered concatenation yields "aaaabbbb".
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      return audioResponse<T>({ mimeType: "audio/wav", data: wavBase64(Buffer.from(text.slice(0, 4))) });
+test("synthesizes each piece with Gemini TTS via x-goog-api-key and joins the WAV audio in text order", async () => {
+  const requests: Array<{ url: string; headers: Record<string, string>; data: object }> = [];
+  const fetchImpl: SpeechFetch = async (url, init) => {
+    requests.push({ url, headers: init.headers, data: JSON.parse(init.body) as object });
+    const text = requestText(init.body);
+    if (text.startsWith("a")) {
+      // The first piece finishes last, so only ordered concatenation yields "aaaabbbb".
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    return audioResponse({ mimeType: "audio/wav", data: wavBase64(Buffer.from(text.slice(0, 4))) });
   };
   const longA = `${"a".repeat(2990)}.`;
   const longB = `${"b".repeat(2990)}.`;
 
-  const audio = await createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("de", `${longA} ${longB}`);
+  const audio = await createGoogleSpeech(speechCredentials, fetchImpl).synthesize("de", `${longA} ${longB}`);
 
   assert.equal(audio.subarray(0, 4).toString("ascii"), "RIFF");
   assert.equal(audio.readUInt32LE(24), 24_000);
@@ -94,126 +89,120 @@ test("synthesizes each piece with Gemini TTS and joins the WAV audio in text ord
     }
   });
   assert.deepEqual(requests.map((request) => request.data), [speechRequest(longA), speechRequest(longB)]);
-  assert.ok(requests.every((request) => request.url === speechEndpoint));
+  assert.ok(requests.every((request) =>
+    request.url === speechEndpoint &&
+    request.headers["x-goog-api-key"] === "test-speech-api-key" &&
+    request.headers["Content-Type"] === "application/json"
+  ));
 });
 
 test("accepts headerless 16-bit PCM and writes its sample rate into the WAV header", async () => {
-  const client: SpeechRequestClient = {
-    async request<T>() {
-      return audioResponse<T>({ mimeType: "audio/L16;codec=pcm;rate=16000", data: Buffer.from("pcmpcmpc").toString("base64") });
-    }
-  };
+  const fetchImpl: SpeechFetch = async () =>
+    audioResponse({ mimeType: "audio/L16;codec=pcm;rate=16000", data: Buffer.from("pcmpcmpc").toString("base64") });
 
-  const audio = await createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("en", "Hello there.");
+  const audio = await createGoogleSpeech(speechCredentials, fetchImpl).synthesize("en", "Hello there.");
 
   assert.equal(audio.readUInt32LE(24), 16_000);
   assert.equal(audio.subarray(44).toString(), "pcmpcmpc");
 });
 
 test("fails without audio when the reply has no audio part", async () => {
-  const client: SpeechRequestClient = {
-    async request<T>() {
-      return { data: { candidates: [{ content: { parts: [{ text: "I cannot read that." }] } }] } as unknown as T };
-    }
-  };
+  const fetchImpl: SpeechFetch = async () =>
+    Response.json({ candidates: [{ content: { parts: [{ text: "I cannot read that." }] } }] });
 
   await assert.rejects(
-    createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("en", "Hello."),
+    createGoogleSpeech(speechCredentials, fetchImpl).synthesize("en", "Hello."),
     (error: unknown) => error instanceof SpeechUpstreamError && error.status === undefined
   );
 });
 
 test("reports upstream failures with the status only, never the spoken text", async () => {
-  const client: SpeechRequestClient = {
-    async request() {
-      throw Object.assign(new Error("Request had invalid text: secret phrase"), { response: { status: 403 } });
-    }
-  };
+  const fetchImpl: SpeechFetch = async () => new Response("Request had invalid text: secret phrase", { status: 403 });
 
   await assert.rejects(
-    createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("en", "secret phrase"),
+    createGoogleSpeech(speechCredentials, fetchImpl).synthesize("en", "secret phrase"),
     (error: unknown) => error instanceof SpeechUpstreamError &&
       error.status === 403 &&
       !error.message.includes("secret phrase")
   );
 });
 
-test("reports Google's codes and 403 message, with the spoken text removed", async () => {
-  const client: SpeechRequestClient = {
-    async request() {
-      throw Object.assign(new Error("Request had invalid text: secret phrase"), {
-        response: {
-          status: 403,
-          data: {
-            error: {
-              status: "PERMISSION_DENIED",
-              message: "Permission 'aiplatform.endpoints.predict' denied on resource 'projects/copilot-web-test'. Request had invalid text: secret phrase",
-              details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "IAM_PERMISSION_DENIED" }]
-            }
-          }
-        }
-      });
+test("reports Google's codes and 403 message, with spoken text and API key removed", async () => {
+  const fetchImpl: SpeechFetch = async () => Response.json({
+    error: {
+      status: "PERMISSION_DENIED",
+      message: "Permission 'aiplatform.endpoints.predict' denied for key test-speech-api-key on 'projects/copilot-web-test'. Request had invalid text: secret phrase",
+      details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "IAM_PERMISSION_DENIED" }]
     }
-  };
+  }, { status: 403 });
 
   await assert.rejects(
-    createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("en", "secret phrase"),
+    createGoogleSpeech(speechCredentials, fetchImpl).synthesize("en", "secret phrase"),
     (error: unknown) => error instanceof SpeechUpstreamError &&
       error.status === 403 &&
       error.reason === "PERMISSION_DENIED, IAM_PERMISSION_DENIED" &&
-      error.detail === "Permission 'aiplatform.endpoints.predict' denied on resource 'projects/copilot-web-test'. Request had invalid text: [spoken text]"
+      error.detail === "Permission 'aiplatform.endpoints.predict' denied for key [api key] on 'projects/copilot-web-test'. Request had invalid text: [spoken text]"
   );
 });
 
 test("omits the message for statuses that can quote the request text", async () => {
-  const client: SpeechRequestClient = {
-    async request() {
-      throw Object.assign(new Error("Request had invalid text: secret phrase"), {
-        response: { status: 400, data: { error: { status: "INVALID_ARGUMENT", message: "Request had invalid text: secret phrase" } } }
-      });
+  const fetchImpl: SpeechFetch = async () => Response.json({
+    error: {
+      status: "INVALID_ARGUMENT",
+      message: "Request had invalid text: secret phrase",
+      details: [{ reason: "API_KEY_INVALID" }]
     }
-  };
+  }, { status: 400 });
 
   await assert.rejects(
-    createGoogleSpeech(speechKey, { getClient: async () => client }).synthesize("en", "secret phrase"),
+    createGoogleSpeech(speechCredentials, fetchImpl).synthesize("en", "secret phrase"),
     (error: unknown) => error instanceof SpeechUpstreamError &&
       error.status === 400 &&
-      error.reason === "INVALID_ARGUMENT" &&
+      error.reason === "INVALID_ARGUMENT, API_KEY_INVALID" &&
       error.detail === undefined
   );
 });
 
-test("loads a service account key and rejects broken files without echoing their contents", async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "copilot-web-speech-test-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const keyPath = path.join(directory, "key.json");
-  await writeFile(keyPath, JSON.stringify(speechKey), { mode: 0o600 });
+test("reads and scrubs PROJECT_ID and API_SECRET_KEY, rejecting partial or malformed values without echoing secrets", () => {
+  const unset: Record<string, string | undefined> = { PROJECT_ID: "   ", API_SECRET_KEY: "" };
+  assert.equal(readSpeechCredentials(unset), undefined);
+  assert.equal("PROJECT_ID" in unset, false);
+  assert.equal("API_SECRET_KEY" in unset, false);
 
-  const loaded = await loadSpeechCredentials(keyPath);
-  assert.equal(loaded.credentials.client_email, "tts@example.iam.gserviceaccount.com");
-  assert.equal(loaded.readableByOthers, false);
+  const valid: Record<string, string | undefined> = {
+    PROJECT_ID: " copilot-web-test ",
+    API_SECRET_KEY: " secret-key-value "
+  };
+  assert.deepEqual(readSpeechCredentials(valid), {
+    projectId: "copilot-web-test",
+    apiKey: "secret-key-value"
+  });
+  assert.equal("PROJECT_ID" in valid, false);
+  assert.equal("API_SECRET_KEY" in valid, false);
 
-  const brokenPath = path.join(directory, "broken.json");
-  await writeFile(brokenPath, "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRIVATE KEY-----\nSECRET-MATERIAL");
-  await assert.rejects(
-    loadSpeechCredentials(brokenPath),
-    (error: unknown) => error instanceof Error && !error.message.includes("SECRET-MATERIAL")
-  );
-
-  const withoutProjectPath = path.join(directory, "without-project.json");
-  await writeFile(withoutProjectPath, JSON.stringify({ ...speechKey, project_id: undefined }), { mode: 0o600 });
-  await assert.rejects(loadSpeechCredentials(withoutProjectPath), /project_id/);
+  for (const broken of [
+    { PROJECT_ID: "copilot-web-test" },
+    { API_SECRET_KEY: "SECRET-MATERIAL" },
+    { PROJECT_ID: "bad/project", API_SECRET_KEY: "SECRET-MATERIAL" },
+    { PROJECT_ID: "copilot-web-test", API_SECRET_KEY: "SECRET-MATERIAL\ninjected" }
+  ]) {
+    const env: Record<string, string | undefined> = { ...broken };
+    assert.throws(
+      () => readSpeechCredentials(env),
+      (error: unknown) => error instanceof Error && !error.message.includes("SECRET-MATERIAL")
+    );
+    assert.equal("PROJECT_ID" in env, false);
+    assert.equal("API_SECRET_KEY" in env, false);
+  }
 });
 
 test("sends the selected locale with the chosen voice and tone, omitting a blank tone", async () => {
   const requests: object[] = [];
-  const client: SpeechRequestClient = {
-    async request<T>(options: { url: string; method: "POST"; data: object; timeout: number }) {
-      requests.push(options.data);
-      return audioResponse<T>({ mimeType: "audio/wav", data: wavBase64(Buffer.from("ok")) });
-    }
+  const fetchImpl: SpeechFetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body) as object);
+    return audioResponse({ mimeType: "audio/wav", data: wavBase64(Buffer.from("ok")) });
   };
-  const speech = createGoogleSpeech(speechKey, { getClient: async () => client });
+  const speech = createGoogleSpeech(speechCredentials, fetchImpl);
 
   await speech.synthesize("en", "Hi.", { voice: "Zephyr", style: "" });
   await speech.synthesize("de", "Hallo.", { voice: "Kore", style: "calm and warm" });

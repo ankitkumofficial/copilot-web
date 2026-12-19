@@ -1,6 +1,3 @@
-import { readFile, stat } from "node:fs/promises";
-import { GoogleAuth, type JWTInput } from "google-auth-library";
-
 const speechVoiceCharacters = {
   Achernar: "Soft",
   Achird: "Friendly",
@@ -66,21 +63,26 @@ export const speechDefaults = Object.fromEntries(
   ])
 ) as Record<SpeechLanguage, { voice: SpeechVoice; style: string }>;
 const speechSampleRate = 24_000;
-const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform";
 const byteEncoder = new TextEncoder();
 
-export interface SpeechRequestClient {
-  request<T>(options: {
-    url: string;
-    method: "POST";
-    data: object;
-    timeout: number;
-  }): Promise<{ data: T }>;
+export interface SpeechCredentials {
+  projectId: string;
+  apiKey: string;
 }
 
-export interface SpeechAuth {
-  getClient(): Promise<SpeechRequestClient>;
-}
+export type SpeechFetch = (
+  url: string,
+  init: {
+    method: "POST";
+    headers: Record<string, string>;
+    body: string;
+    signal: AbortSignal;
+  }
+) => Promise<{
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}>;
 
 export interface GoogleSpeech {
   synthesize(language: SpeechLanguage, text: string, settings?: SpeechSettings): Promise<Buffer>;
@@ -171,65 +173,43 @@ export function splitSpeechText(text: string, maximumBytes = maximumSynthesisByt
   return pieces;
 }
 
-export type SpeechKey = JWTInput & { project_id: string };
-
-export function createGoogleSpeech(credentials: SpeechKey, auth?: SpeechAuth): GoogleSpeech {
-  const speechAuth = auth ?? new GoogleAuth({ credentials, scopes: [cloudPlatformScope] });
-  const generateUrl = `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(credentials.project_id)}/locations/global/publishers/google/models/${speechModel}:generateContent`;
+export function createGoogleSpeech(credentials: SpeechCredentials, fetchImpl: SpeechFetch = fetch): GoogleSpeech {
+  const generateUrl = `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(credentials.projectId)}/locations/global/publishers/google/models/${speechModel}:generateContent`;
   return {
     async synthesize(language, text, settings = {}) {
-      const client = await speechAuth.getClient();
       const speech = {
         language,
         voice: settings.voice ?? defaultSpeechVoices[language],
         style: settings.style ?? defaultSpeechStyles[language]
       };
       const clips = await Promise.all(
-        splitSpeechText(text).map((piece) => synthesizePiece(client, generateUrl, speech, piece))
+        splitSpeechText(text).map((piece) => synthesizePiece(fetchImpl, generateUrl, credentials.apiKey, speech, piece))
       );
       return joinClips(clips);
     }
   };
 }
 
-export interface SpeechCredentials {
-  credentials: SpeechKey;
-  readableByOthers: boolean;
-}
-
-export async function loadSpeechCredentials(credentialsPath: string): Promise<SpeechCredentials> {
-  const invalid = new Error("COPILOT_WEB_GOOGLE_TTS_CREDENTIALS must point to a readable service account JSON key with a project_id");
-  let raw: string;
-  let mode: number;
-  try {
-    mode = (await stat(credentialsPath)).mode;
-    raw = await readFile(credentialsPath, "utf8");
-  } catch {
-    throw invalid;
+export function readSpeechCredentials(
+  env: { PROJECT_ID?: string | undefined; API_SECRET_KEY?: string | undefined }
+): SpeechCredentials | undefined {
+  const projectId = env.PROJECT_ID?.trim() ?? "";
+  const apiKey = env.API_SECRET_KEY?.trim() ?? "";
+  delete env.PROJECT_ID;
+  delete env.API_SECRET_KEY;
+  if (projectId === "" && apiKey === "") {
+    return undefined;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    // Parser errors can quote file contents, which hold the private key, so they are replaced.
-    throw invalid;
+  if (
+    projectId === "" ||
+    apiKey === "" ||
+    /[\u0000-\u001f\u007f\s/\\?#]/.test(projectId) ||
+    /[^\x21-\x7e]/.test(apiKey)
+  ) {
+    // Reject invalid values without echoing secret material or letting Headers quote the API key.
+    throw new Error("PROJECT_ID and API_SECRET_KEY must both be set to valid values for Google Cloud TTS");
   }
-  if (!isServiceAccountKey(parsed)) {
-    throw invalid;
-  }
-  return { credentials: parsed, readableByOthers: (mode & 0o077) !== 0 };
-}
-
-function isServiceAccountKey(value: unknown): value is SpeechKey {
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-  const key = value as JWTInput;
-  return key.type === "service_account" &&
-    typeof key.client_email === "string" &&
-    typeof key.private_key === "string" &&
-    typeof key.project_id === "string" &&
-    key.project_id !== "";
+  return { projectId, apiKey };
 }
 
 interface SpeechClip {
@@ -244,17 +224,21 @@ interface GenerateContentResponse {
 }
 
 async function synthesizePiece(
-  client: SpeechRequestClient,
+  fetchImpl: SpeechFetch,
   url: string,
+  apiKey: string,
   speech: { language: SpeechLanguage; voice: SpeechVoice; style: string },
   text: string
 ): Promise<SpeechClip> {
-  let response: { data: GenerateContentResponse };
+  let response: Awaited<ReturnType<SpeechFetch>>;
   try {
-    response = await client.request<GenerateContentResponse>({
-      url,
+    response = await fetchImpl(url, {
       method: "POST",
-      data: {
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
+      body: JSON.stringify({
         contents: [{ role: "user", parts: [speech.style === "" ? { text } : { text, speechMetadata: { style: speech.style } }] }],
         generationConfig: {
           responseModalities: ["AUDIO"],
@@ -263,14 +247,23 @@ async function synthesizePiece(
             voiceConfig: { voice: speech.voice }
           }
         }
-      },
-      timeout: synthesisTimeoutMs
+      }),
+      signal: AbortSignal.timeout(synthesisTimeoutMs)
     });
-  } catch (error) {
-    const failure = upstreamFailure(error, text);
-    throw new SpeechUpstreamError(failure.status, failure.reason, failure.detail);
+  } catch {
+    throw new SpeechUpstreamError(undefined);
   }
-  const inline = response.data.candidates?.[0]?.content?.parts?.find((part) => part.inlineData?.data)?.inlineData;
+  if (!response.ok) {
+    const failure = upstreamFailure(
+      response.status,
+      await response.json().catch(() => undefined),
+      text,
+      apiKey
+    );
+    throw new SpeechUpstreamError(response.status, failure.reason, failure.detail);
+  }
+  const data = await response.json().catch(() => undefined) as GenerateContentResponse | undefined;
+  const inline = data?.candidates?.[0]?.content?.parts?.find((part) => part.inlineData?.data)?.inlineData;
   if (!inline?.data) {
     throw new SpeechUpstreamError(undefined);
   }
@@ -342,21 +335,14 @@ function wavFile(pcm: Buffer, sampleRate: number): Buffer {
 }
 
 interface UpstreamFailure {
-  status: number | undefined;
   reason: string | undefined;
   detail: string | undefined;
 }
 
-function upstreamFailure(error: unknown, spokenText: string): UpstreamFailure {
-  const response = typeof error === "object" && error !== null && "response" in error ? error.response : undefined;
-  if (typeof response !== "object" || response === null) {
-    return { status: undefined, reason: undefined, detail: undefined };
-  }
-  const status = "status" in response && typeof response.status === "number" ? response.status : undefined;
-  const data = "data" in response ? response.data : undefined;
+function upstreamFailure(status: number, data: unknown, spokenText: string, apiKey: string): UpstreamFailure {
   const failure = typeof data === "object" && data !== null && "error" in data ? data.error : undefined;
   if (typeof failure !== "object" || failure === null) {
-    return { status, reason: undefined, detail: undefined };
+    return { reason: undefined, detail: undefined };
   }
   const details = "details" in failure && Array.isArray(failure.details) ? failure.details : [];
   const codes = [
@@ -365,15 +351,18 @@ function upstreamFailure(error: unknown, spokenText: string): UpstreamFailure {
   ].filter((code): code is string => typeof code === "string" && /^[A-Z_]+$/.test(code));
   const message = "message" in failure && typeof failure.message === "string" ? failure.message : undefined;
   return {
-    status,
     reason: codes.length > 0 ? codes.join(", ") : undefined,
     // Only 401 and 403 messages are kept, because other statuses can quote the request text.
-    detail: (status === 401 || status === 403) && message !== undefined ? redactSpokenText(message, spokenText) : undefined
+    detail: (status === 401 || status === 403) && message !== undefined ? redactDetail(message, spokenText, apiKey) : undefined
   };
 }
 
-function redactSpokenText(message: string, spokenText: string): string {
-  return message.split(spokenText).join("[spoken text]").replace(/\s+/g, " ").slice(0, 200);
+function redactDetail(message: string, spokenText: string, apiKey: string): string {
+  return message
+    .split(apiKey).join("[api key]")
+    .split(spokenText).join("[spoken text]")
+    .replace(/\s+/g, " ")
+    .slice(0, 200);
 }
 
 function byteLength(value: string): number {

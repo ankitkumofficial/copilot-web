@@ -105,10 +105,10 @@ import { readTerminalMaximum, TerminalManager } from "./terminal.js";
 import {
   createGoogleSpeech,
   isSpeechLanguage,
-  loadSpeechCredentials,
   maximumSpeechStyleLength,
   maximumSpeechTextBytes,
   parseSpeechSettings,
+  readSpeechCredentials,
   speechDefaults,
   speechVoiceOptions,
   SpeechSettingsError,
@@ -348,17 +348,9 @@ function readPort(): number {
   return value;
 }
 
-async function readGoogleSpeech(): Promise<GoogleSpeech | undefined> {
-  const credentialsPath = process.env.COPILOT_WEB_GOOGLE_TTS_CREDENTIALS?.trim();
-  delete process.env.COPILOT_WEB_GOOGLE_TTS_CREDENTIALS;
-  if (!credentialsPath) {
-    return undefined;
-  }
-  const { credentials, readableByOthers } = await loadSpeechCredentials(credentialsPath);
-  if (readableByOthers) {
-    console.warn("[speech] The credentials file is readable by other users; run chmod 600 on it.");
-  }
-  return createGoogleSpeech(credentials);
+function readGoogleSpeech(): GoogleSpeech | undefined {
+  const credentials = readSpeechCredentials(process.env);
+  return credentials ? createGoogleSpeech(credentials) : undefined;
 }
 
 function readBooleanEnvironment(name: string): boolean {
@@ -1688,7 +1680,7 @@ async function readCopilotSettingsDefaults(): Promise<NewSessionDefaults> {
 async function main(): Promise<void> {
   const port = readPort();
   const branding = readBranding();
-  const googleSpeech = await readGoogleSpeech();
+  const googleSpeech = readGoogleSpeech();
   const projectsDirectory = path.resolve(
     expandHome(process.env.COPILOT_PROJECTS_DIR ?? path.join(os.homedir(), "projects"))
   );

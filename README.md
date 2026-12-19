@@ -130,11 +130,11 @@ remote service.
 - Next to **Ask Copilot**, choose the **EN** or **DE** speaker to read the
   selected text aloud in English or German. Click the same speaker again to
   stop; choosing the other one switches language. With
-  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` set, playback uses Gemini 3.8 Flash-Lite
+  `PROJECT_ID` and `API_SECRET_KEY` set, playback uses Gemini 3.8 Flash-Lite
   TTS on Google Cloud (Vertex AI) with the language set to `en-US` for **EN** or
   `de-DE` for **DE**. The speaker shows a cloud badge because the selected text
   is sent to Google. Turn off **Cloud TTS** in **Voices** to use local voices
-  instead. Without the variable, playback uses the browser's
+  instead. Without those variables, playback uses the browser's
   built-in speech synthesis with a local system voice for that language
   (preferring en-US and de-DE); it never falls back to another language or to a
   remote/cloud voice. If no matching local voice is installed, the speaker is
@@ -215,8 +215,8 @@ remote service.
 - **Voices** in the **More actions** (⋯) menu, directly below **Keep awake**,
   opens the **Voices** dialog. Its **Use Cloud TTS** checkbox turns reading
   aloud with Gemini TTS on Google Cloud on or off. It is on by default when
-  `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` is set; turning it off uses local system
-  voices and sends no selected text to Google. Without the variable, the checkbox
+  `PROJECT_ID` and `API_SECRET_KEY` are set; turning it off uses local system
+  voices and sends no selected text to Google. Without those variables, the checkbox
   is disabled and its hover text says Cloud TTS is not set. English and German
   each have a tab that lists the 30 prebuilt Gemini voices, with **Play** for a
   short sample and an optional tone of up to 210 characters. Samples send their
@@ -612,7 +612,7 @@ Reloading the page restores the screen of a running terminal.
 - The interactive terminal does not persist across server restarts, has no
   command presets or search yet, and is not supported on Windows.
 - Reading aloud with Google Cloud sends the selected text to Google, and Voices
-  samples and tone text go to Google too. Without the credentials variable, or
+  samples and tone text go to Google too. Without `PROJECT_ID` and `API_SECRET_KEY`, or
   with **Cloud TTS** turned off in **Voices**, the text stays on this machine.
 - Voice dictation uses the browser's Web Speech API, not a local speech model.
   Recognition availability and language support depend on the browser, and its
@@ -728,7 +728,8 @@ the date they were saved on; selections saved in an earlier month count as none.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `COPILOT_WEB_USER` | unset | User name used to derive the browser title and the sidebar title with its brand mark |
-| `COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` | unset | Path to a service account JSON key with a `project_id` and only the Vertex AI User role (`roles/aiplatform.user`). When set, reading aloud sends the selected text to Google Cloud. Startup stops if the file is missing or invalid |
+| `PROJECT_ID` | unset | Google Cloud project ID for Vertex AI TTS; must be set together with `API_SECRET_KEY`. When both are set, reading aloud sends the selected text to Google Cloud. Startup stops if only one is set or either value is invalid |
+| `API_SECRET_KEY` | unset | Google Cloud API key authorized for Vertex AI (`aiplatform.googleapis.com`); must be set together with `PROJECT_ID` |
 | `PORT` | `8765` | Local HTTP port |
 | `COPILOT_HOME` | `~/.copilot` | Copilot CLI configuration directory; used to read `settings.json` |
 | `COPILOT_PROJECTS_DIR` | `~/projects` | Starting directory for new conversations |
@@ -744,14 +745,13 @@ the date they were saved on; selections saved in an earlier month count as none.
 To read aloud with Google Cloud, enable the Vertex AI API
 (`aiplatform.googleapis.com`) on a Google Cloud project and link that project to an
 eligible paid billing account. Google returns a 403 for unlinked projects and
-ineligible accounts, including Free Trial accounts. Create a service
-account with only the Vertex AI User role (`roles/aiplatform.user`) and download its
-JSON key. Store the key outside the repository with `chmod 600`, and set
-`COPILOT_WEB_GOOGLE_TTS_CREDENTIALS` to its path. For the `cpw` LaunchAgent, set the
-variable in `~/.zshenv`. Each reading sends at most 20,000 bytes of selected text to
-Gemini 3.8 Flash-Lite TTS. Google Cloud bills for input text and generated audio,
-and Google's terms apply to that data. The server warns at startup if the key file
-is readable by other users.
+ineligible accounts, including Free Trial accounts. Create a Google Cloud API key
+bound to a service account with only the Vertex AI User role
+(`roles/aiplatform.user`), restrict the key to the Vertex AI API, and export
+`PROJECT_ID` and `API_SECRET_KEY` (in `~/.zshenv` for the `cpw` LaunchAgent). Each
+reading sends at most 20,000 bytes of selected text to Gemini 3.8 Flash-Lite TTS.
+Google Cloud bills for input text and generated audio, and Google's terms apply to
+that data.
 
 Session deletion is confirmation-protected in the browser. ACP deletion is
 preferred when advertised; otherwise the backend uses Copilot CLI's native

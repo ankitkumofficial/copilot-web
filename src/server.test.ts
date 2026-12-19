@@ -1143,16 +1143,6 @@ async function startTestServer(t: TestContext, options: {
     );
   }
 
-  const googleCredentialsPath = path.join(directory, "google-tts-service-account.json");
-  if (options.googleCredentials) {
-    await writeFile(googleCredentialsPath, JSON.stringify({
-      type: "service_account",
-      project_id: "copilot-web-test",
-      client_email: "copilot-web-tts@example.iam.gserviceaccount.com",
-      private_key: "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n"
-    }), { mode: 0o600 });
-  }
-
   const serverEntry = fileURLToPath(new URL("./server.js", import.meta.url));
   const child = spawn(process.execPath, [serverEntry], {
     cwd: directory,
@@ -1170,7 +1160,8 @@ async function startTestServer(t: TestContext, options: {
         : fakeCpwCommand,
       COPILOT_ALLOW_ALL: String(options.allowAll ?? false),
       COPILOT_WEB_USER: options.webUser ?? "",
-      COPILOT_WEB_GOOGLE_TTS_CREDENTIALS: options.googleCredentials ? googleCredentialsPath : "",
+      PROJECT_ID: options.googleCredentials ? "copilot-web-test" : "",
+      API_SECRET_KEY: options.googleCredentials ? "test-speech-api-key" : "",
       COPILOT_SDK_PATH: path.join(copilotSdk, "index.js"),
       COPILOT_NATIVE_SESSION_DELETE: String(options.nativeSessionDelete ?? false),
       TEST_MCP_COMMAND: String(options.advertiseMcp ?? true),
@@ -10129,7 +10120,7 @@ test("shows Cloud TTS as disabled with setup guidance in Voices when credentials
 }, async (t) => {
   const server = await startTestServer(t);
   const { evaluate, waitFor } = await startTestBrowser(t, server.baseUrl);
-  await waitFor(`document.querySelector("#voices-cloud-toggle")?.title.includes("COPILOT_WEB_GOOGLE_TTS_CREDENTIALS")`);
+  await waitFor(`document.querySelector("#voices-cloud-toggle")?.title.includes("PROJECT_ID and API_SECRET_KEY")`);
   await evaluate(`document.querySelector("#composer-more-button").click()`);
   await evaluate(`document.querySelector("#voices-open").click()`);
   await waitFor(`document.querySelector("#voices-dialog").open`);
@@ -10146,7 +10137,7 @@ test("shows Cloud TTS as disabled with setup guidance in Voices when credentials
   })()`), [
     true,
     false,
-    "Cloud TTS is not set. Set COPILOT_WEB_GOOGLE_TTS_CREDENTIALS to a service account key file, then restart copilot-web.",
+    "Cloud TTS is not set. Set PROJECT_ID and API_SECRET_KEY, then restart copilot-web.",
     true,
     true,
     false
